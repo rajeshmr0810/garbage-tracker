@@ -44,7 +44,14 @@ router.post(
     const areaId = requireString(req.body?.areaId, "areaId", { min: 1, max: 40 });
     const issueType = requireEnum(
       req.body?.issueType,
-      ["Missed pickup", "Incomplete collection", "Delayed arrival", "Rude staff", "Other"],
+      [
+        "Missed pickup",
+        "Incomplete collection",
+        "Delayed arrival",
+        "Waste spilled during loading",
+        "Rude staff",
+        "Other"
+      ],
       "issueType"
     );
     const description = requireString(req.body?.description, "Description", { min: 5, max: 1000 });
@@ -226,7 +233,14 @@ router.post(
     const areaId = requireString(req.body?.areaId, "areaId", { min: 1, max: 40 });
     const category = requireEnum(
       req.body?.category,
-      ["Overflowing bin", "Roadside dumping", "Mixed waste pile", "Dead animal / hazard", "Other"],
+      [
+        "Overflowing bin",
+        "Roadside dumping",
+        "Construction debris",
+        "Mixed waste pile",
+        "Dead animal / hazard",
+        "Other"
+      ],
       "category"
     );
     const severity = requireEnum(req.body?.severity, ["Low", "Medium", "High"], "severity");

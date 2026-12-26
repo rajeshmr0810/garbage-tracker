@@ -451,7 +451,15 @@ router.post(
   asyncHandler(async (req, res) => {
     const category = requireEnum(
       req.body?.category,
-      ["Breakdown", "Maintenance needed", "Low fuel", "Tyre / brake issue", "Other"],
+      [
+        "Breakdown",
+        "Maintenance needed",
+        "Fuel issue",
+        "Low fuel",
+        "Tire / brake problem",
+        "Tyre / brake issue",
+        "Other"
+      ],
       "category"
     );
     const severity = requireEnum(req.body?.severity, ["Low", "Medium", "High"], "severity");

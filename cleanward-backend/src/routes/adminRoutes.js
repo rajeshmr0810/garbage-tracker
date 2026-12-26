@@ -328,7 +328,7 @@ router.patch(
 router.patch(
   "/overflow-reports/:id",
   asyncHandler(async (req, res) => {
-    const status = requireEnum(req.body?.status, ["Open", "Assigned", "Resolved"], "status");
+    const status = requireEnum(req.body?.status, ["Open", "Assigned", "Resolved", "Rejected"], "status");
     const { report, auditEntry } = store.mutate((state) => {
       const target = state.overflowReports.find((r) => r.id === req.params.id);
       if (!target) throw new AppError(404, "Overflow report not found.", "NOT_FOUND");

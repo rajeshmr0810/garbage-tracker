@@ -19,6 +19,10 @@ import AdminView from "./components/AdminView.jsx";
 import {
   DEMO_OTP, PING_INTERVAL_SEC, STORAGE_KEY, appendAudit, buildDefaultState, getRouteStops, isTripStale
 } from "./data/seedData.js";
+import {
+  adminApi, driverApi, getToken, publicApi, residentApi
+} from "./lib/api.js";
+import { connectSocket, disconnectSocket } from "./lib/socket.js";
 
 function loadInitialState() {
   try {
@@ -46,6 +50,8 @@ export default function App() {
   const [browserOffline, setBrowserOffline] = useState(
     typeof navigator !== "undefined" ? !navigator.onLine : false
   );
+  const [backendConnected, setBackendConnected] = useState(false);
+  const [socketConnected, setSocketConnected] = useState(false);
   const [toasts, setToasts] = useState([]);
   const [showInfo, setShowInfo] = useState(false);
   const [deferredInstall, setDeferredInstall] = useState(null);
@@ -83,7 +89,435 @@ export default function App() {
     }
   }, [state, addToast]);
 
+  // ── Backend Hydration Helpers ────────────────────────────
+  const refreshPublicState = useCallback(async (selectedAreaIdOverride = null) => {
+    try {
+      const [cfgRes, areasRes, routesRes, noticesRes, pcRes, ovfRes, ratingsRes] =
+        await Promise.all([
+          publicApi.config(),
+          publicApi.areas(),
+          publicApi.routes(),
+          publicApi.notices(),
+          residentApi.getPickupConfirmations(),
+          residentApi.getOverflowReports(),
+          residentApi.getRatings()
+        ]);
+
+      const apiAreas = (areasRes.data || []).map(({ route: _r, ...rest }) => rest);
+      const apiRoutes = routesRes.data || [];
+      const tripsMap = {};
+      const routeVehicles = [];
+      apiRoutes.forEach((r) => {
+        if (r.trip) {
+          const { stale: _s, ...cleanTrip } = r.trip;
+          tripsMap[r.id] = cleanTrip;
+        }
+        if (r.vehicle) routeVehicles.push(r.vehicle);
+      });
+      const cleanRoutes = apiRoutes.map(({ vehicle: _v, stops: _st, truckCoords: _tc, trip: _t, ...rest }) => rest);
+
+      const areaIdToLoad = selectedAreaIdOverride || apiAreas[0]?.id;
+      let scheduleData = null;
+      if (areaIdToLoad) {
+        try {
+          const schRes = await publicApi.areaSchedule(areaIdToLoad);
+          scheduleData = schRes.data;
+        } catch {
+          // ignore
+        }
+      }
+
+      setState((prev) => {
+        const mergedVehicles = [...prev.vehicles];
+        routeVehicles.forEach((rv) => {
+          const idx = mergedVehicles.findIndex((x) => x.id === rv.id);
+          if (idx >= 0) mergedVehicles[idx] = { ...mergedVehicles[idx], ...rv };
+          else mergedVehicles.push(rv);
+        });
+
+        const nextSelectedAreaId = apiAreas.some((a) => a.id === prev.selectedAreaId)
+          ? prev.selectedAreaId
+          : apiAreas[0]?.id || prev.selectedAreaId;
+
+        return {
+          ...prev,
+          geofenceAutoComplete:
+            cfgRes.data?.geofenceAutoComplete ?? prev.geofenceAutoComplete,
+          areas: apiAreas.length ? apiAreas : prev.areas,
+          selectedAreaId: nextSelectedAreaId,
+          routes: cleanRoutes.length ? cleanRoutes : prev.routes,
+          trips: Object.keys(tripsMap).length ? { ...prev.trips, ...tripsMap } : prev.trips,
+          vehicles: mergedVehicles,
+          notices: noticesRes.data || prev.notices,
+          pickupConfirmations: pcRes.data || prev.pickupConfirmations,
+          overflowReports: ovfRes.data || prev.overflowReports,
+          ratings: ratingsRes.data || prev.ratings,
+          weeklySchedule:
+            scheduleData?.area?.id
+              ? { ...prev.weeklySchedule, [scheduleData.area.id]: scheduleData.weeklySchedule }
+              : prev.weeklySchedule
+        };
+      });
+
+      setBackendConnected(true);
+      setNowMs(Date.now());
+      return true;
+    } catch {
+      setBackendConnected(false);
+      return false;
+    }
+  }, []);
+
+  const refreshResidentComplaints = useCallback(async () => {
+    if (!getToken("resident")) return;
+    try {
+      const res = await residentApi.getComplaints();
+      setState((prev) => ({
+        ...prev,
+        complaints: res.data || prev.complaints
+      }));
+    } catch {
+      // ignore if token expired or offline
+    }
+  }, []);
+
+  const refreshDriverRoute = useCallback(async () => {
+    if (!getToken("driver")) return;
+    try {
+      const res = await driverApi.getMyRoute();
+      const { driver, route, vehicle, trip, stops, geofenceAutoComplete, vehicleIssues } =
+        res.data || {};
+      setState((prev) => {
+        const nextDrivers = driver
+          ? prev.drivers.some((d) => d.id === driver.id)
+            ? prev.drivers.map((d) => (d.id === driver.id ? { ...d, ...driver } : d))
+            : [...prev.drivers, driver]
+          : prev.drivers;
+
+        const nextRoutes = route
+          ? prev.routes.some((r) => r.id === route.id)
+            ? prev.routes.map((r) => (r.id === route.id ? { ...r, ...route } : r))
+            : [...prev.routes, route]
+          : prev.routes;
+
+        const nextVehicles = vehicle
+          ? prev.vehicles.some((v) => v.id === vehicle.id)
+            ? prev.vehicles.map((v) => (v.id === vehicle.id ? { ...v, ...vehicle } : v))
+            : [...prev.vehicles, vehicle]
+          : prev.vehicles;
+
+        const nextAreas =
+          stops && stops.length
+            ? prev.areas.map((a) => stops.find((s) => s.id === a.id) || a)
+            : prev.areas;
+
+        return {
+          ...prev,
+          drivers: nextDrivers,
+          routes: nextRoutes,
+          vehicles: nextVehicles,
+          areas: nextAreas,
+          trips: route && trip ? { ...prev.trips, [route.id]: trip } : prev.trips,
+          geofenceAutoComplete:
+            geofenceAutoComplete != null ? geofenceAutoComplete : prev.geofenceAutoComplete,
+          vehicleIssues: vehicleIssues || prev.vehicleIssues
+        };
+      });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshAdminData = useCallback(async () => {
+    if (!getToken("admin")) return;
+    try {
+      const [monRes, cmpRes, vehRes, notRes, audRes, anaRes, opsRes] = await Promise.all([
+        adminApi.getMonitor(),
+        adminApi.getComplaints(),
+        adminApi.getVehicles(),
+        adminApi.getNotices(),
+        adminApi.getAuditLog({ limit: 120 }),
+        adminApi.getAnalytics(),
+        adminApi.getPilotChecklist()
+      ]);
+
+      setState((prev) => {
+        const monRoutes = monRes.data?.routes || [];
+        const tripsMap = { ...prev.trips };
+        const cleanRoutes = monRoutes.map(({ driver: _d, vehicle: _v, truckCoords: _tc, stats: _st, trip, ...rest }) => {
+          if (trip) {
+            const { stale: _s, ...cleanTrip } = trip;
+            tripsMap[rest.id] = cleanTrip;
+          }
+          return rest;
+        });
+
+        return {
+          ...prev,
+          routes: cleanRoutes.length ? cleanRoutes : prev.routes,
+          trips: tripsMap,
+          vehicles: vehRes.data || prev.vehicles,
+          drivers: anaRes.data?.drivers || prev.drivers,
+          complaints: cmpRes.data || prev.complaints,
+          notices: notRes.data || prev.notices,
+          auditLog: audRes.data || prev.auditLog,
+          vehicleIssues: monRes.data?.openVehicleIssues
+            ? (() => {
+                const map = new Map(prev.vehicleIssues.map((x) => [x.id, x]));
+                monRes.data.openVehicleIssues.forEach((x) => map.set(x.id, x));
+                return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+              })()
+            : prev.vehicleIssues,
+          backupLogs: monRes.data?.backupLogs || prev.backupLogs,
+          pickupConfirmations: anaRes.data?.pickupVerification?.items || prev.pickupConfirmations,
+          adminAnalytics: anaRes.data || prev.adminAnalytics,
+          pilotChecklist: opsRes.data || prev.pilotChecklist
+        };
+      });
+      setBackendConnected(true);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Initial load on mount
+  useEffect(() => {
+    refreshPublicState(state.selectedAreaId).then((ok) => {
+      if (ok) {
+        if (getToken("resident")) refreshResidentComplaints();
+        if (getToken("driver")) refreshDriverRoute();
+        if (getToken("admin")) refreshAdminData();
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Re-fetch role-specific data when switching roles
+  useEffect(() => {
+    if (!backendConnected) return;
+    if (state.role === "admin" && state.session.adminEmail && getToken("admin")) {
+      refreshAdminData();
+    } else if (state.role === "driver" && state.session.driverId && getToken("driver")) {
+      refreshDriverRoute();
+    } else if (state.role === "resident" && getToken("resident")) {
+      refreshResidentComplaints();
+    }
+  }, [
+    state.role,
+    state.session.adminEmail,
+    state.session.driverId,
+    backendConnected,
+    refreshAdminData,
+    refreshDriverRoute,
+    refreshResidentComplaints
+  ]);
+
+  // Real-time Socket.IO connection & event handlers
+  useEffect(() => {
+    if (offline) {
+      disconnectSocket();
+      setSocketConnected(false);
+      return;
+    }
+
+    const activeToken =
+      state.role === "admin"
+        ? getToken("admin")
+        : state.role === "driver"
+        ? getToken("driver")
+        : getToken("resident") || getToken("admin") || getToken("driver");
+
+    const sock = connectSocket(activeToken);
+
+    const subscribeAll = () => {
+      setSocketConnected(true);
+      const wards = Array.from(new Set(state.areas.map((a) => a.ward)));
+      wards.forEach((w) => sock.emit("subscribe:ward", w));
+      state.routes.forEach((r) => sock.emit("subscribe:route", r.id));
+    };
+
+    sock.on("connect", subscribeAll);
+    sock.on("disconnect", () => setSocketConnected(false));
+
+    sock.on("trip:location", (payload) => {
+      if (!payload?.routeId) return;
+      setState((prev) => {
+        const cur = prev.trips[payload.routeId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [payload.routeId]: {
+              ...cur,
+              lastLat: payload.lat ?? cur.lastLat,
+              lastLng: payload.lng ?? cur.lastLng,
+              progress: payload.progress ?? cur.progress,
+              lastUpdated: payload.lastUpdated || Date.now()
+            }
+          }
+        };
+      });
+      setNowMs(Date.now());
+    });
+
+    sock.on("trip:status", (payload) => {
+      if (!payload?.routeId || !payload?.trip) return;
+      setState((prev) => ({
+        ...prev,
+        trips: {
+          ...prev.trips,
+          [payload.routeId]: { ...prev.trips[payload.routeId], ...payload.trip }
+        }
+      }));
+    });
+
+    sock.on("stop:updated", (payload) => {
+      if (!payload?.routeId || !payload?.areaId || !payload?.stopState) return;
+      setState((prev) => {
+        const cur = prev.trips[payload.routeId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [payload.routeId]: {
+              ...cur,
+              stopStatuses: {
+                ...cur.stopStatuses,
+                [payload.areaId]: payload.stopState
+              }
+            }
+          }
+        };
+      });
+    });
+
+    sock.on("geofence:triggered", (hit) => {
+      if (!hit?.routeId || !hit?.stopId) return;
+      setState((prev) => {
+        const cur = prev.trips[hit.routeId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [hit.routeId]: {
+              ...cur,
+              lastUpdated: Date.now(),
+              stopStatuses: {
+                ...cur.stopStatuses,
+                [hit.stopId]: {
+                  status: "completed",
+                  completedAt: hit.triggeredAt || Date.now(),
+                  note: `Auto-marked inside ${hit.radiusMeters || 100}m geofence`,
+                  autoCompleted: true,
+                  needsConfirmation: true
+                }
+              }
+            }
+          }
+        };
+      });
+      addToast(`Geofence auto-completed: ${hit.stopName} (${hit.radiusMeters}m zone).`, "success");
+    });
+
+    sock.on("complaint:created", (cmp) => {
+      if (!cmp?.id) return;
+      setState((prev) => {
+        if (prev.complaints.some((c) => c.id === cmp.id)) return prev;
+        return { ...prev, complaints: [cmp, ...prev.complaints] };
+      });
+    });
+
+    sock.on("complaint:updated", (cmp) => {
+      if (!cmp?.id) return;
+      setState((prev) => ({
+        ...prev,
+        complaints: prev.complaints.map((c) => (c.id === cmp.id ? { ...c, ...cmp } : c))
+      }));
+    });
+
+    sock.on("complaint:escalated", (cmp) => {
+      if (!cmp?.id) return;
+      setState((prev) => ({
+        ...prev,
+        complaints: prev.complaints.map((c) => (c.id === cmp.id ? { ...c, ...cmp } : c))
+      }));
+    });
+
+    sock.on("pickup:mismatch", (pc) => {
+      if (!pc?.id) return;
+      setState((prev) => ({
+        ...prev,
+        pickupConfirmations: [
+          pc,
+          ...(prev.pickupConfirmations || []).filter((x) => x.id !== pc.id)
+        ]
+      }));
+      addToast(`Mismatch alert: ${pc.areaName || pc.areaId} reported missed!`, "warning");
+    });
+
+    sock.on("overflow:created", (report) => {
+      if (!report?.id) return;
+      setState((prev) => {
+        if (prev.overflowReports.some((r) => r.id === report.id)) return prev;
+        return { ...prev, overflowReports: [report, ...prev.overflowReports] };
+      });
+    });
+
+    sock.on("overflow:updated", (report) => {
+      if (!report?.id) return;
+      setState((prev) => ({
+        ...prev,
+        overflowReports: prev.overflowReports.map((r) => (r.id === report.id ? { ...r, ...report } : r))
+      }));
+    });
+
+    sock.on("vehicle:issue_created", (issue) => {
+      if (!issue?.id) return;
+      setState((prev) => {
+        if (prev.vehicleIssues.some((vi) => vi.id === issue.id)) return prev;
+        return { ...prev, vehicleIssues: [issue, ...prev.vehicleIssues] };
+      });
+    });
+
+    sock.on("vehicle:backup_assigned", (log) => {
+      if (log?.text) {
+        setState((prev) => ({ ...prev, backupLogs: [log, ...prev.backupLogs] }));
+      }
+      refreshPublicState();
+      if (getToken("admin")) refreshAdminData();
+    });
+
+    sock.on("notice:published", (notice) => {
+      if (!notice?.id) return;
+      setState((prev) => {
+        if (prev.notices.some((n) => n.id === notice.id)) return prev;
+        return { ...prev, notices: [notice, ...prev.notices] };
+      });
+    });
+
+    sock.on("audit:entry", (entry) => {
+      if (!entry?.id) return;
+      setState((prev) => {
+        if ((prev.auditLog || []).some((a) => a.id === entry.id)) return prev;
+        return { ...prev, auditLog: [entry, ...(prev.auditLog || [])].slice(0, 120) };
+      });
+    });
+
+    return () => {
+      sock.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offline, state.role, state.session.adminEmail, state.session.driverId, state.session.residentPhone]);
+
   const simulateLocationTick = useCallback((manual = false) => {
+    if (backendConnected && !manual) {
+      refreshPublicState();
+      return;
+    }
+
     const autoDoneStops = [];
     setState((prev) => {
       const nextTrips = { ...prev.trips };
@@ -101,7 +535,6 @@ export default function App() {
             (s) => (trip.stopStatuses?.[s.id]?.status || "pending") === "pending"
           );
 
-          // Geofence auto-complete when vehicle passes within configured radius
           if (prev.geofenceAutoComplete && nextPending && nextProgress >= 0.90) {
             const radius = nextPending.geofenceRadius || 100;
             nextTrips[route.id] = {
@@ -145,7 +578,7 @@ export default function App() {
     } else if (manual) {
       addToast("Live GPS location refreshed.", "success");
     }
-  }, [addToast]);
+  }, [addToast, backendConnected, refreshPublicState]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -199,23 +632,43 @@ export default function App() {
     return false;
   }, [deferredInstall]);
 
-  const handleRefresh = useCallback(() => {
+  const handleRefresh = useCallback(async () => {
     setCountdown(PING_INTERVAL_SEC);
-    simulateLocationTick(true);
-  }, [simulateLocationTick]);
+    const ok = await refreshPublicState(state.selectedAreaId);
+    if (ok) {
+      if (state.role === "admin" && getToken("admin")) await refreshAdminData();
+      if (state.role === "driver" && getToken("driver")) await refreshDriverRoute();
+      if (state.role === "resident" && getToken("resident")) await refreshResidentComplaints();
+      addToast("Synced live data from backend.", "success");
+    } else {
+      simulateLocationTick(true);
+    }
+  }, [
+    refreshPublicState,
+    refreshAdminData,
+    refreshDriverRoute,
+    refreshResidentComplaints,
+    simulateLocationTick,
+    state.selectedAreaId,
+    state.role,
+    addToast
+  ]);
 
-  const enqueueOrRun = useCallback((desc, updater) => {
+  const enqueueOrRun = useCallback((desc, updater, syncEvent = null) => {
     setState((prev) => {
       const updated = updater(prev);
       if (prev.simulatedOffline || (typeof navigator !== "undefined" && !navigator.onLine)) {
+        const qid = `Q-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
         return {
           ...updated,
           offlineQueue: [
             ...updated.offlineQueue,
             {
-              id: `Q-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+              id: qid,
+              idempotencyKey: qid,
               desc,
-              createdAt: Date.now()
+              createdAt: Date.now(),
+              ...(syncEvent || {})
             }
           ]
         };
@@ -227,39 +680,64 @@ export default function App() {
     }
   }, [offline, addToast]);
 
-  const handleSyncQueue = useCallback(() => {
-    if (offline) {
+  const handleSyncQueue = useCallback(async (queueOverride = null) => {
+    const queue = queueOverride || state.offlineQueue;
+    if (!queueOverride && offline) {
       addToast("Still offline — turn off Offline Mode to sync.", "warning");
       return;
     }
-    const count = state.offlineQueue.length;
+    const count = queue.length;
     if (!count) {
       addToast("All driver updates are already synced.", "success");
       return;
     }
+
+    if (getToken("driver")) {
+      try {
+        const payload = queue.map((q) => ({
+          idempotencyKey: q.idempotencyKey || q.id,
+          type: q.type || "generic",
+          areaId: q.areaId,
+          status: q.status,
+          note: q.note,
+          delayMinutes: q.delayMinutes,
+          lat: q.lat,
+          lng: q.lng,
+          createdAt: q.createdAt
+        }));
+        const res = await driverApi.syncQueue(payload);
+        setState((p) => ({ ...p, offlineQueue: [] }));
+        await refreshDriverRoute();
+        const appliedCount = res.data?.applied?.length ?? count;
+        addToast(`Synced ${appliedCount} queued update${appliedCount !== 1 ? "s" : ""} to backend.`, "success");
+        return;
+      } catch (err) {
+        addToast(`Sync failed: ${err.message}`, "danger");
+        return;
+      }
+    }
+
     setState((p) => ({ ...p, offlineQueue: [] }));
     addToast(`Synced ${count} queued update${count > 1 ? "s" : ""}.`, "success");
-  }, [offline, state.offlineQueue.length, addToast]);
+  }, [offline, state.offlineQueue, addToast, refreshDriverRoute]);
 
   const handleToggleOffline = useCallback((checked) => {
     setState((p) => ({ ...p, simulatedOffline: checked }));
     if (!checked && state.offlineQueue.length > 0) {
+      const snapshot = [...state.offlineQueue];
       setTimeout(() => {
-        setState((p) => {
-          const n = p.offlineQueue.length;
-          if (n > 0) addToast(`Back online! Auto-synced ${n} queued update${n > 1 ? "s" : ""}.`, "success");
-          return { ...p, offlineQueue: [] };
-        });
-      }, 500);
+        handleSyncQueue(snapshot);
+      }, 450);
     }
-  }, [state.offlineQueue.length, addToast]);
+  }, [state.offlineQueue, handleSyncQueue]);
 
   const resetDemo = () => {
     localStorage.removeItem(STORAGE_KEY);
     setState(buildDefaultState());
     setCountdown(PING_INTERVAL_SEC);
     setShowInfo(false);
-    addToast("Demo workspace reset.", "success");
+    refreshPublicState();
+    addToast("Local view reset and refreshed from backend.", "success");
   };
 
   const residentMobileTabs = [
@@ -314,10 +792,27 @@ export default function App() {
         </nav>
 
         <div className="topbar-right">
-          <div className={`net-pill ${offline ? "offline" : "live"}`}>
+          <div
+            className={`net-pill ${offline ? "offline" : "live"}`}
+            title={
+              backendConnected
+                ? socketConnected
+                  ? "Connected to backend API & live Socket.IO"
+                  : "Connected to backend API (HTTP polling)"
+                : "Backend unreachable — showing local fallback data"
+            }
+          >
             <span className={`dot ${!offline && state.autoLive ? "pulse" : ""}`} />
             <span className="net-label">
-              {offline ? `Offline · ${state.offlineQueue.length} queued` : state.autoLive ? `Live · ${countdown}s` : "Paused"}
+              {offline
+                ? `Offline · ${state.offlineQueue.length} queued`
+                : backendConnected
+                ? state.autoLive
+                  ? `${socketConnected ? "Live WS" : "API Live"} · ${countdown}s`
+                  : "API Paused"
+                : state.autoLive
+                ? `Demo · ${countdown}s`
+                : "Paused"}
             </span>
           </div>
           <ThemeSwitcher themeId={themeId} onChange={handleThemeChange} />
@@ -335,6 +830,8 @@ export default function App() {
             onInstallApp={handleInstallApp}
             canInstallPrompt={Boolean(deferredInstall)}
             isInstalled={isInstalled}
+            backendConnected={backendConnected}
+            onRefreshComplaints={refreshResidentComplaints}
             addToast={addToast}
           />
         )}
@@ -346,8 +843,10 @@ export default function App() {
             offline={offline}
             enqueueOrRun={enqueueOrRun}
             onToggleOffline={handleToggleOffline}
-            onSyncQueue={handleSyncQueue}
+            onSyncQueue={() => handleSyncQueue()}
             onRefresh={handleRefresh}
+            backendConnected={backendConnected}
+            onRefreshDriverRoute={refreshDriverRoute}
             addToast={addToast}
           />
         )}
@@ -357,12 +856,14 @@ export default function App() {
             setState={setState}
             nowMs={nowMs}
             onRefresh={handleRefresh}
+            backendConnected={backendConnected}
+            onRefreshAdmin={refreshAdminData}
             addToast={addToast}
           />
         )}
 
         <footer className="footer-note">
-          <span><MagneticWord tag="span">CleanWard React Frontend · PRD v2 (Dec 26, 2026) · Phase 1 & Phase 2</MagneticWord></span>
+          <span><MagneticWord tag="span">CleanWard React Frontend · PRD v2 (Dec 26, 2026) · Connected to Node/Express/Socket.IO API</MagneticWord></span>
           <div className="row-wrap">
             <button className="btn btn-ghost btn-sm" onClick={() => setShowInfo(true)}><MagneticWord>Scope & Demo Tips</MagneticWord></button>
             <button className="btn btn-ghost btn-sm" onClick={resetDemo}><MagneticWord>Reset Demo</MagneticWord></button>
@@ -399,21 +900,23 @@ export default function App() {
           onClose={() => setShowInfo(false)}
           footer={
             <>
-              <button className="btn btn-danger-soft btn-sm" onClick={resetDemo}>Reset Demo Data</button>
+              <button className="btn btn-danger-soft btn-sm" onClick={resetDemo}>Reset Local Cache</button>
               <button className="btn btn-primary btn-sm" onClick={() => setShowInfo(false)}>Done</button>
             </>
           }
         >
           <div className="stack-sm">
             <p style={{ margin: 0, fontSize: 14 }}>
-              Built strictly with <strong>React 18 + Vite</strong> from <strong>PRD: Garbage collection tracking website (Version 2 · Dec 26, 2026 · Owner: Rajesh MR)</strong>.
+              Built strictly with <strong>React 18 + Vite</strong> connected to the <strong>CleanWard Node.js + Express + Socket.IO backend</strong> (<code>/api/v1</code>).
             </p>
             <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, color: "var(--text-secondary)" }}>
-              <li><strong>Resident:</strong> Public schedule & smart ETA, one-tap <em>Pickup Confirmation</em> prompt, installable PWA + push alert controls, and simulated OTP (<strong>{DEMO_OTP}</strong>) for complaints with 48h SLA tracking.</li>
-              <li><strong>Driver:</strong> Demo login <strong>DRV-104 / 1234</strong> with <em>Geofence Auto-Complete</em> (confirm or correct), Offline Mode & sync queue, and vehicle health reports.</li>
+              <li><strong>Resident:</strong> Public schedule & smart ETA, one-tap <em>Pickup Confirmation</em> prompt, installable PWA + push alert controls, and backend Phone OTP (<strong>{DEMO_OTP}</strong>) for complaints with 48h SLA tracking.</li>
+              <li><strong>Driver:</strong> Demo login <strong>DRV-104 / 1234</strong> with server-side <em>Geofence Auto-Complete</em>, Offline Mode & idempotent <code>/driver/sync</code> queue, and vehicle health reports.</li>
               <li><strong>Admin:</strong> Two role logins — <strong>Ward Admin</strong> (<code>admin@ward14.gov.in</code>) and <strong>Senior Officer</strong> (<code>officer@municipal.gov.in</code>) — with overdue-first SLA timers, driver-vs-resident verification, audit log, backup assignment, analytics & CSV export.</li>
             </ul>
-            <div className="help">State persists in <code>localStorage</code>. All themes, 3D hover effects, background canvas, mouse trail & preloader are preserved.</div>
+            <div className="help">
+              Status: <strong>{backendConnected ? (socketConnected ? "Connected (HTTP + WebSocket)" : "Connected (HTTP)") : "Backend offline — using local fallback"}</strong>.
+            </div>
           </div>
         </Modal>
       )}

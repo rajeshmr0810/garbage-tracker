@@ -11,8 +11,17 @@ import {
   getAdminRoleLabel, getComplaintSla, getRouteStops, isTripStale,
   sortComplaintsBySla, todayISO
 } from "../data/seedData.js";
+import { adminApi, authApi, clearToken, getToken, setToken } from "../lib/api.js";
 
-export default function AdminView({ state, setState, nowMs, onRefresh, addToast }) {
+export default function AdminView({
+  state,
+  setState,
+  nowMs,
+  onRefresh,
+  backendConnected,
+  onRefreshAdmin,
+  addToast
+}) {
   const [email, setEmail] = useState(ADMIN_ACCOUNTS[0].email);
   const [password, setPassword] = useState(ADMIN_ACCOUNTS[0].password);
   const [complaintFilter, setComplaintFilter] = useState("All");
@@ -37,7 +46,30 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
   const [newVeh, setNewVeh] = useState({ reg: "", type: "Auto Tipper (1.5T)", status: "standby" });
   const [newNotice, setNewNotice] = useState({ type: "delay", ward: "All Wards", title: "", message: "" });
 
-  const signInAccount = (acct) => {
+  const signInAccount = async (acct, passwordOverride = null) => {
+    if (backendConnected) {
+      try {
+        const pw = passwordOverride ?? acct.password ?? "cleanward2026";
+        const res = await authApi.adminLogin(acct.email, pw);
+        setToken("admin", res.data.token);
+        const adm = res.data.admin;
+        setState((p) => ({
+          ...p,
+          session: {
+            ...p.session,
+            adminEmail: adm.email,
+            adminName: adm.name,
+            adminRole: adm.role,
+            adminWard: adm.wardScope
+          }
+        }));
+        if (onRefreshAdmin) await onRefreshAdmin();
+        addToast(`Signed in as ${adm.name} (${getAdminRoleLabel(adm.role)}).`, "success");
+      } catch (err) {
+        addToast(err.message || "Invalid email or password. Demo password is cleanward2026.", "danger");
+      }
+      return;
+    }
     setState((p) => ({
       ...p,
       session: {
@@ -58,13 +90,13 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
     addToast(`Signed in as ${acct.name} (${getAdminRoleLabel(acct.role)}).`, "success");
   };
 
-  if (!state.session.adminEmail) {
+  if (!state.session.adminEmail || (backendConnected && !getToken("admin"))) {
     const handleAdminLogin = (e) => {
       e.preventDefault();
       const matched = ADMIN_ACCOUNTS.find(
         (a) => a.email.toLowerCase() === email.trim().toLowerCase()
       );
-      if (matched && password !== matched.password) {
+      if (!backendConnected && matched && password !== matched.password) {
         addToast("Invalid password. Demo password is cleanward2026.", "danger");
         return;
       }
@@ -74,7 +106,8 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
           name: "Ward Admin",
           role: "ward_admin",
           wardScope: "Ward 14"
-        }
+        },
+        password
       );
     };
 
@@ -149,8 +182,22 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
     setBackupVehicleId(firstCand?.id || "");
   };
 
-  const confirmBackup = (e) => {
+  const confirmBackup = async (e) => {
     e.preventDefault();
+    if (backendConnected && getToken("admin")) {
+      try {
+        await adminApi.assignBackup(backupRouteId, {
+          vehicleId: backupVehicleId,
+          reason: backupReason
+        });
+        if (onRefreshAdmin) await onRefreshAdmin();
+        setBackupRouteId(null);
+        addToast("Backup vehicle assigned & recorded in audit log!", "success");
+      } catch (err) {
+        addToast(err.message || "Backup assignment failed.", "danger");
+      }
+      return;
+    }
     setState((prev) => {
       const r = prev.routes.find((x) => x.id === backupRouteId);
       const oldV = prev.vehicles.find((v) => v.id === r?.vehicleId);
@@ -181,9 +228,22 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
     addToast("Backup vehicle assigned & recorded in audit log!", "success");
   };
 
-  const escalateComplaint = (complaint) => {
+  const escalateComplaint = async (complaint) => {
     if (!isSenior) {
       addToast("Only a Senior Officer can escalate overdue complaints.", "warning");
+      return;
+    }
+    if (backendConnected && getToken("admin")) {
+      try {
+        const res = await adminApi.escalateComplaint(complaint.id);
+        setState((prev) => ({
+          ...prev,
+          complaints: prev.complaints.map((c) => (c.id === complaint.id ? res.data : c))
+        }));
+        addToast(`${complaint.id} escalated for priority action.`, "warning");
+      } catch (err) {
+        addToast(err.message || "Could not escalate complaint.", "danger");
+      }
       return;
     }
     setState((prev) => ({
@@ -222,7 +282,17 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
     URL.revokeObjectURL(url);
   };
 
-  const exportCsv = () => {
+  const exportCsv = async () => {
+    const filename = `cleanward-report-${todayISO()}.csv`;
+    if (backendConnected && getToken("admin")) {
+      try {
+        await adminApi.downloadComplaintsCsv(filename);
+        addToast("Ward complaints & SLA CSV exported.", "success");
+        return;
+      } catch {
+        // fallback below
+      }
+    }
     const rows = [
       ["ComplaintID", "Area", "Date", "IssueType", "Status", "SLA", "Escalated", "AssignedTo"],
       ...sortComplaintsBySla(state.complaints, nowMs).map((c) => [
@@ -236,11 +306,21 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         c.assignedTo || ""
       ])
     ];
-    downloadCsv(`cleanward-report-${todayISO()}.csv`, rows);
+    downloadCsv(filename, rows);
     addToast("Ward complaints & SLA CSV exported.", "success");
   };
 
-  const exportAuditCsv = () => {
+  const exportAuditCsv = async () => {
+    const filename = `cleanward-audit-log-${todayISO()}.csv`;
+    if (backendConnected && getToken("admin")) {
+      try {
+        await adminApi.downloadAuditCsv(filename);
+        addToast("Audit log CSV exported.", "success");
+        return;
+      } catch {
+        // fallback below
+      }
+    }
     const rows = [
       ["AuditID", "Timestamp", "Actor", "Role", "Category", "Target", "Detail"],
       ...(state.auditLog || []).map((l) => [
@@ -253,7 +333,7 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         l.detail
       ])
     ];
-    downloadCsv(`cleanward-audit-log-${todayISO()}.csv`, rows);
+    downloadCsv(filename, rows);
     addToast("Audit log CSV exported.", "success");
   };
 
@@ -319,12 +399,13 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         </button>
         <button
           className="admin-nav-btn"
-          onClick={() =>
+          onClick={() => {
+            clearToken("admin");
             setState((p) => ({
               ...p,
               session: { ...p.session, adminEmail: null, adminName: null, adminRole: null, adminWard: null }
-            }))
-          }
+            }));
+          }}
         >
           <span className="admin-nav-left"><LogoutIcon /><span>Sign Out</span></span>
         </button>
@@ -514,8 +595,21 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
                             className="select"
                             style={{ minHeight: 32, padding: "4px 8px", fontSize: 12.5 }}
                             value={r.status}
-                            onChange={(e) => {
+                            onChange={async (e) => {
                               const status = e.target.value;
+                              if (backendConnected && getToken("admin")) {
+                                try {
+                                  const res = await adminApi.updateOverflowReport(r.id, status);
+                                  setState((p) => ({
+                                    ...p,
+                                    overflowReports: p.overflowReports.map((x) => (x.id === r.id ? res.data : x))
+                                  }));
+                                  addToast(`${r.id} marked ${status}.`, "success");
+                                } catch (err) {
+                                  addToast(err.message || "Update failed.", "danger");
+                                }
+                                return;
+                              }
                               setState((p) => ({
                                 ...p,
                                 overflowReports: p.overflowReports.map((x) => (x.id === r.id ? { ...x, status } : x)),
@@ -583,7 +677,21 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
                             {vi.status !== "Resolved" && (
                               <button
                                 className="btn btn-primary btn-sm"
-                                onClick={() => {
+                                onClick={async () => {
+                                  if (backendConnected && getToken("admin")) {
+                                    try {
+                                      await adminApi.resolveVehicleIssue(vi.id);
+                                      if (onRefreshAdmin) await onRefreshAdmin();
+                                      setState((p) => ({
+                                        ...p,
+                                        vehicleIssues: p.vehicleIssues.map((x) => (x.id === vi.id ? { ...x, status: "Resolved" } : x))
+                                      }));
+                                      addToast(`${vi.id} resolved.`, "success");
+                                    } catch (err) {
+                                      addToast(err.message || "Could not resolve issue.", "danger");
+                                    }
+                                    return;
+                                  }
                                   setState((p) => ({
                                     ...p,
                                     vehicleIssues: p.vehicleIssues.map((x) => (x.id === vi.id ? { ...x, status: "Resolved" } : x)),
@@ -707,7 +815,20 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
                   <div className="row-wrap">
                     <button
                       className="btn btn-secondary btn-sm"
-                      onClick={() =>
+                      onClick={async () => {
+                        if (backendConnected && getToken("admin")) {
+                          try {
+                            const res = await adminApi.updateNotice(n.id, { active: !n.active });
+                            setState((p) => ({
+                              ...p,
+                              notices: p.notices.map((x) => (x.id === n.id ? res.data : x))
+                            }));
+                            addToast(`Notice ${res.data.active ? "shown" : "hidden"}.`, "success");
+                          } catch (err) {
+                            addToast(err.message || "Could not update notice.", "danger");
+                          }
+                          return;
+                        }
                         setState((p) => ({
                           ...p,
                           notices: p.notices.map((x) => (x.id === n.id ? { ...x, active: !x.active } : x)),
@@ -716,17 +837,30 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
                             target: n.id,
                             detail: `${n.active ? "Hidden" : "Published"} notice "${n.title}"`
                           })
-                        }))
-                      }
+                        }));
+                      }}
                     >
                       {n.active ? "Hide" : "Show"}
                     </button>
                     <button
                       className="btn btn-ghost btn-sm"
                       title={isSenior ? "Delete notice" : "Senior Officer permission required"}
-                      onClick={() => {
+                      onClick={async () => {
                         if (!isSenior) {
                           addToast("Deleting notices requires Senior Officer role.", "warning");
+                          return;
+                        }
+                        if (backendConnected && getToken("admin")) {
+                          try {
+                            await adminApi.deleteNotice(n.id);
+                            setState((p) => ({
+                              ...p,
+                              notices: p.notices.filter((x) => x.id !== n.id)
+                            }));
+                            addToast("Notice deleted.", "success");
+                          } catch (err) {
+                            addToast(err.message || "Could not delete notice.", "danger");
+                          }
                           return;
                         }
                         setState((p) => ({
@@ -934,8 +1068,27 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         <Modal title={`Manage ${managingComplaint.id}`} onClose={() => setManagingComplaint(null)}>
           <form
             className="stack-sm"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
+              if (backendConnected && getToken("admin")) {
+                try {
+                  const res = await adminApi.updateComplaint(managingComplaint.id, {
+                    status: managingComplaint.status,
+                    assignedTo: managingComplaint.assignedTo,
+                    adminNote: managingComplaint.adminNote,
+                    rejectReason: managingComplaint.status === "Rejected" ? managingComplaint.rejectReason : ""
+                  });
+                  setState((p) => ({
+                    ...p,
+                    complaints: p.complaints.map((c) => (c.id === managingComplaint.id ? res.data : c))
+                  }));
+                  addToast(`${managingComplaint.id} updated to ${managingComplaint.status}.`, "success");
+                  setManagingComplaint(null);
+                } catch (err) {
+                  addToast(err.message || "Could not update complaint.", "danger");
+                }
+                return;
+              }
               setState((p) => ({
                 ...p,
                 complaints: p.complaints.map((c) =>
@@ -980,9 +1133,32 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         <Modal title={`Edit Schedule & Geofence · ${editingArea.name}`} onClose={() => setEditingArea(null)}>
           <form
             className="stack-sm"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const radius = Math.max(40, Math.min(300, Number(editingArea.geofenceRadius) || 100));
+              if (backendConnected && getToken("admin")) {
+                try {
+                  const res = await adminApi.updateArea(editingArea.id, {
+                    scheduledTime: editingArea.scheduledTime.trim(),
+                    geofenceRadius: radius
+                  });
+                  setState((p) => ({
+                    ...p,
+                    areas: p.areas.map((a) => (a.id === editingArea.id ? res.data : a)),
+                    weeklySchedule: {
+                      ...p.weeklySchedule,
+                      [editingArea.id]: (p.weeklySchedule[editingArea.id] || defaultWeek(editingArea.scheduledTime)).map((d) =>
+                        d.time === "—" ? d : { ...d, time: editingArea.scheduledTime.trim() }
+                      )
+                    }
+                  }));
+                  setEditingArea(null);
+                  addToast("Schedule & geofence radius updated (logged).", "success");
+                } catch (err) {
+                  addToast(err.message || "Could not update area.", "danger");
+                }
+                return;
+              }
               setState((p) => ({
                 ...p,
                 areas: p.areas.map((a) =>
@@ -1041,10 +1217,35 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         <Modal title="Add Collection Area" onClose={() => setShowAreaModal(false)}>
           <form
             className="stack-sm"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              const id = `a${Date.now()}`;
               const radius = Math.max(40, Math.min(300, Number(newArea.geofenceRadius) || 100));
+              if (backendConnected && getToken("admin")) {
+                try {
+                  const res = await adminApi.createArea({
+                    ward: newArea.ward.trim(),
+                    name: newArea.name.trim(),
+                    street: newArea.street.trim(),
+                    routeId: newArea.routeId,
+                    scheduledTime: newArea.scheduledTime.trim(),
+                    geofenceRadius: radius
+                  });
+                  const created = res.data;
+                  setState((p) => ({
+                    ...p,
+                    areas: [...p.areas, created],
+                    weeklySchedule: { ...p.weeklySchedule, [created.id]: defaultWeek(created.scheduledTime) }
+                  }));
+                  if (onRefreshAdmin) onRefreshAdmin();
+                  setNewArea({ ward: "Ward 14", name: "", street: "", routeId: "r1", scheduledTime: "09:00", geofenceRadius: 100 });
+                  setShowAreaModal(false);
+                  addToast("Area added & logged.", "success");
+                } catch (err) {
+                  addToast(err.message || "Could not create area.", "danger");
+                }
+                return;
+              }
+              const id = `a${Date.now()}`;
               setState((p) => ({
                 ...p,
                 areas: [
@@ -1103,9 +1304,26 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         <Modal title="Add Fleet Vehicle" onClose={() => setShowVehicleModal(false)}>
           <form
             className="stack-sm"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const reg = newVeh.reg.trim().toUpperCase();
+              if (backendConnected && getToken("admin")) {
+                try {
+                  const res = await adminApi.createVehicle({
+                    reg,
+                    type: newVeh.type.trim(),
+                    status: newVeh.status,
+                    fuel: 90
+                  });
+                  setState((p) => ({ ...p, vehicles: [...p.vehicles, res.data] }));
+                  setNewVeh({ reg: "", type: "Auto Tipper (1.5T)", status: "standby" });
+                  setShowVehicleModal(false);
+                  addToast("Vehicle added.", "success");
+                } catch (err) {
+                  addToast(err.message || "Could not add vehicle.", "danger");
+                }
+                return;
+              }
               setState((p) => ({
                 ...p,
                 vehicles: [...p.vehicles, { id: `v${Date.now()}`, reg, type: newVeh.type.trim(), status: newVeh.status, fuel: 90, assignedRouteId: null, backupFor: null }],
@@ -1132,8 +1350,29 @@ export default function AdminView({ state, setState, nowMs, onRefresh, addToast 
         <Modal title="Publish Resident Notice" onClose={() => setShowNoticeModal(false)}>
           <form
             className="stack-sm"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
+              if (backendConnected && getToken("admin")) {
+                try {
+                  const res = await adminApi.createNotice({
+                    type: newNotice.type,
+                    ward: newNotice.ward,
+                    title: newNotice.title.trim(),
+                    message: newNotice.message.trim()
+                  });
+                  const created = res.data;
+                  setState((p) => ({
+                    ...p,
+                    notices: [created, ...p.notices.filter((n) => n.id !== created.id)]
+                  }));
+                  setNewNotice({ type: "delay", ward: "All Wards", title: "", message: "" });
+                  setShowNoticeModal(false);
+                  addToast("Notice published & logged.", "success");
+                } catch (err) {
+                  addToast(err.message || "Could not publish notice.", "danger");
+                }
+                return;
+              }
               const id = `n-${Date.now()}`;
               setState((p) => ({
                 ...p,

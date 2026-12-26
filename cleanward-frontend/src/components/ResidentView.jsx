@@ -9,6 +9,9 @@ import {
   DEMO_OTP, SLA_HOURS, appendAudit, compressImageFile, defaultWeek, fmtAgo, fmtClock, fmtClockSec,
   getComplaintSla, getRouteStops, nextCodeId, predictArrival, sortComplaintsBySla, todayISO
 } from "../data/seedData.js";
+import {
+  authApi, clearToken, getToken, publicApi, residentApi, setToken
+} from "../lib/api.js";
 
 const RATING_FLAGS = ["On time", "Missed", "Incomplete pickup", "Spilled waste", "Polite crew"];
 
@@ -21,6 +24,8 @@ export default function ResidentView({
   onInstallApp,
   canInstallPrompt,
   isInstalled,
+  backendConnected,
+  onRefreshComplaints,
   addToast
 }) {
   const [complaintFilter, setComplaintFilter] = useState("All");
@@ -77,7 +82,7 @@ export default function ResidentView({
 
   const openComplaintFlow = () => {
     setCForm((f) => ({ ...f, areaId: area.id }));
-    if (!state.session.residentPhone) {
+    if (!state.session.residentPhone || (backendConnected && !getToken("resident"))) {
       setOtpSent(false);
       setShowOtpModal(true);
     } else {
@@ -85,17 +90,45 @@ export default function ResidentView({
     }
   };
 
-  const handleSendOtp = () => {
+  const handleSendOtp = async () => {
     const digits = otpPhone.replace(/\D/g, "");
     if (digits.length < 10) {
       addToast("Enter a valid 10-digit mobile number.", "warning");
       return;
     }
     setOtpPhone(digits);
+    if (backendConnected) {
+      try {
+        const res = await authApi.sendResidentOtp(digits);
+        if (res.data?.demoHint) setOtpCode(res.data.demoHint);
+        setOtpSent(true);
+        addToast("OTP sent from backend!", "success");
+      } catch (err) {
+        addToast(err.message || "Failed to send OTP.", "danger");
+      }
+      return;
+    }
     setOtpSent(true);
   };
 
-  const handleVerifyOtp = () => {
+  const handleVerifyOtp = async () => {
+    if (backendConnected) {
+      try {
+        const res = await authApi.verifyResidentOtp(otpPhone, otpCode.trim());
+        setToken("resident", res.data.token);
+        setState((prev) => ({
+          ...prev,
+          session: { ...prev.session, residentPhone: res.data.user?.phone || otpPhone }
+        }));
+        setShowOtpModal(false);
+        setShowComplaintModal(true);
+        addToast("Mobile number verified!", "success");
+        if (onRefreshComplaints) onRefreshComplaints();
+      } catch (err) {
+        addToast(err.message || `Invalid OTP. Use demo code ${DEMO_OTP}.`, "danger");
+      }
+      return;
+    }
     if (otpCode.trim() !== DEMO_OTP) {
       addToast(`Invalid OTP. Use demo code ${DEMO_OTP}.`, "danger");
       return;
@@ -106,8 +139,37 @@ export default function ResidentView({
     addToast("Mobile number verified!", "success");
   };
 
-  const handleSubmitComplaint = (e) => {
+  const handleSubmitComplaint = async (e) => {
     e.preventDefault();
+    if (backendConnected && getToken("resident")) {
+      try {
+        const res = await residentApi.createComplaint({
+          areaId: cForm.areaId,
+          date: cForm.date,
+          issueType: cForm.issueType,
+          description: cForm.description.trim(),
+          photo: cForm.photo
+        });
+        const created = res.data;
+        setState((prev) => ({
+          ...prev,
+          residentTab: "complaints",
+          complaints: [created, ...prev.complaints.filter((c) => c.id !== created.id)]
+        }));
+        setCForm({ areaId: area.id, date: todayISO(), issueType: "Missed pickup", description: "", photo: null });
+        setShowComplaintModal(false);
+        addToast(`Complaint ${created.id} submitted! 48h SLA timer started.`, "success");
+      } catch (err) {
+        if (err.status === 401) {
+          clearToken("resident");
+          setShowComplaintModal(false);
+          setOtpSent(false);
+          setShowOtpModal(true);
+        }
+        addToast(err.message || "Could not submit complaint.", "danger");
+      }
+      return;
+    }
     const id = nextCodeId(state.complaints, "CMP", 2043);
     const newItem = {
       id,
@@ -143,7 +205,37 @@ export default function ResidentView({
     addToast(`Complaint ${id} submitted! 48h SLA timer started.`, "success");
   };
 
-  const handlePickupConfirm = (answer) => {
+  const handlePickupConfirm = async (answer) => {
+    if (backendConnected) {
+      try {
+        const res = await residentApi.submitPickupConfirmation({
+          areaId: area.id,
+          answer,
+          date: todayISO()
+        });
+        const entry = res.data;
+        setState((prev) => ({
+          ...prev,
+          pickupConfirmations: [
+            entry,
+            ...(prev.pickupConfirmations || []).filter((pc) => !(pc.areaId === area.id && pc.date === todayISO()))
+          ]
+        }));
+        if (answer === "yes") {
+          addToast("Thanks! Pickup confirmed for your street.", "success");
+        } else {
+          addToast(
+            entry.mismatch
+              ? "Mismatch flagged to Ward Admin! You can also file a formal complaint."
+              : "Marked as missed — tap Report Missed Pickup to add details.",
+            "warning"
+          );
+        }
+      } catch (err) {
+        addToast(err.message || "Could not save pickup confirmation.", "danger");
+      }
+      return;
+    }
     const driverStatus = trip?.stopStatuses?.[area.id]?.status || "pending";
     const mismatch = answer === "no" && driverStatus === "completed";
     const entry = {
@@ -193,10 +285,21 @@ export default function ResidentView({
       }
     }
     const nextEnabled = !state.pushPrefs.enabled;
+    const nextPrefs = { ...state.pushPrefs, enabled: nextEnabled };
     setState((prev) => ({
       ...prev,
-      pushPrefs: { ...prev.pushPrefs, enabled: nextEnabled }
+      pushPrefs: nextPrefs
     }));
+    if (backendConnected) {
+      residentApi.subscribePush({
+        endpoint: `web-local://${area.id}`,
+        areaId: area.id,
+        enabled: nextEnabled,
+        arrival: nextPrefs.arrival,
+        delay: nextPrefs.delay,
+        holiday: nextPrefs.holiday
+      }).catch(() => {});
+    }
     if (nextEnabled) {
       addToast(
         status === "granted"
@@ -209,7 +312,7 @@ export default function ResidentView({
     }
   };
 
-  const handleSendTestAlert = () => {
+  const handleSendTestAlert = async () => {
     const msg = `CleanWard: ${vehicle?.reg || "Truck"} is approaching ${area.name} (${eta.window}).`;
     if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
       try {
@@ -217,6 +320,9 @@ export default function ResidentView({
       } catch {
         // fallback toast below
       }
+    }
+    if (backendConnected) {
+      residentApi.testPush(area.id).catch(() => {});
     }
     addToast(`Push preview: ${msg}`, "success");
   };
@@ -240,10 +346,33 @@ export default function ResidentView({
     addToast("GPS location pinned (permission granted).", "success");
   };
 
-  const handleSubmitOverflow = (e) => {
+  const handleSubmitOverflow = async (e) => {
     e.preventDefault();
     const target = state.areas.find((a) => a.id === oForm.areaId) || area;
     const gps = oForm.gps || { lat: target.lat, lng: target.lng };
+    if (backendConnected) {
+      try {
+        const res = await residentApi.createOverflowReport({
+          areaId: target.id,
+          category: oForm.category,
+          severity: oForm.severity,
+          description: oForm.description.trim(),
+          lat: gps.lat,
+          lng: gps.lng,
+          photo: oForm.photo
+        });
+        const created = res.data;
+        setState((prev) => ({
+          ...prev,
+          overflowReports: [created, ...prev.overflowReports.filter((r) => r.id !== created.id)]
+        }));
+        setOForm({ areaId: area.id, category: "Overflowing bin", severity: "Medium", description: "", gps: null, photo: null });
+        addToast(`Overflow report ${created.id} posted anonymously.`, "success");
+      } catch (err) {
+        addToast(err.message || "Could not post overflow report.", "danger");
+      }
+      return;
+    }
     const id = nextCodeId(state.overflowReports, "OVF", 310);
     setState((prev) => ({
       ...prev,
@@ -268,7 +397,20 @@ export default function ResidentView({
     addToast(`Overflow report ${id} posted anonymously.`, "success");
   };
 
-  const handleConfirmOverflow = (id) => {
+  const handleConfirmOverflow = async (id) => {
+    if (backendConnected) {
+      try {
+        const res = await residentApi.confirmOverflowReport(id);
+        setState((prev) => ({
+          ...prev,
+          overflowReports: prev.overflowReports.map((r) => (r.id === id ? res.data : r))
+        }));
+        addToast(`Confirmed ${id} — helps prevent duplicate dispatches.`);
+      } catch (err) {
+        addToast(err.message || "Could not confirm report.", "danger");
+      }
+      return;
+    }
     setState((prev) => ({
       ...prev,
       overflowReports: prev.overflowReports.map((r) =>
@@ -278,8 +420,28 @@ export default function ResidentView({
     addToast(`Confirmed ${id} — helps prevent duplicate dispatches.`);
   };
 
-  const handleSubmitRating = (e) => {
+  const handleSubmitRating = async (e) => {
     e.preventDefault();
+    if (backendConnected) {
+      try {
+        const res = await residentApi.createRating({
+          areaId: rForm.areaId,
+          stars: rForm.stars,
+          flags: rForm.flags,
+          comment: rForm.comment.trim()
+        });
+        const created = res.data;
+        setState((prev) => ({
+          ...prev,
+          ratings: [created, ...prev.ratings.filter((x) => x.id !== created.id)]
+        }));
+        setRForm((f) => ({ ...f, comment: "" }));
+        addToast("Thank you! Your collection rating was recorded.", "success");
+      } catch (err) {
+        addToast(err.message || "Could not submit rating.", "danger");
+      }
+      return;
+    }
     setState((prev) => ({
       ...prev,
       ratings: [
@@ -372,7 +534,20 @@ export default function ResidentView({
               className="select"
               style={{ border: 0, padding: "2px 0", fontWeight: 700, fontSize: 15, minHeight: "auto", background: "transparent" }}
               value={area.id}
-              onChange={(e) => setState((p) => ({ ...p, selectedAreaId: e.target.value }))}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setState((p) => ({ ...p, selectedAreaId: nextId }));
+                if (backendConnected) {
+                  publicApi.areaSchedule(nextId).then((res) => {
+                    if (res.data?.weeklySchedule) {
+                      setState((p) => ({
+                        ...p,
+                        weeklySchedule: { ...p.weeklySchedule, [nextId]: res.data.weeklySchedule }
+                      }));
+                    }
+                  }).catch(() => {});
+                }
+              }}
               aria-label="Select your area"
             >
               {state.areas.map((a) => (
@@ -931,6 +1106,7 @@ export default function ResidentView({
                   type="button"
                   style={{ background: "none", border: 0, color: "var(--primary)", textDecoration: "underline", padding: 0 }}
                   onClick={() => {
+                    clearToken("resident");
                     setState((p) => ({ ...p, session: { ...p.session, residentPhone: null } }));
                     setShowComplaintModal(false);
                   }}
