@@ -1,0 +1,28 @@
+{
+  "name": "cleanward-backend",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CleanWard Municipal Garbage Collection Tracker Backend (PRD Version 2 — Node.js, Express, Socket.IO, PostgreSQL-ready).",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/api.test.js",
+    "db:reset": "node -e \"import('node:fs').then(fs=>{fs.rmSync('data/cleanward-db.json',{force:true});console.log('Database reset — will auto-seed on next start.');})\""
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "socket.io": "^4.8.1"
+  },
+  "optionalDependencies": {
+    "pg": "^8.13.1",
+    "web-push": "^3.6.7"
+  }
+}

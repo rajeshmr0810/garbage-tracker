@@ -1,0 +1,19 @@
+{
+  "name": "CleanWard — Garbage Collection Tracker",
+  "short_name": "CleanWard",
+  "description": "Track municipal garbage vehicle arrival times, confirm pickups, report missed pickups, and manage ward sanitation routes.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eef7f3",
+  "theme_color": "#059669",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["utilities", "government", "lifestyle"]
+}
