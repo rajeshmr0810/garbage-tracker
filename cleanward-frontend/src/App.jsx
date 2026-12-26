@@ -361,6 +361,18 @@ export default function App() {
       setNowMs(Date.now());
     });
 
+    sock.on("trip:stale", (stale) => {
+      if (!stale?.routeName) return;
+      addToast(`Stale GPS alert: ${stale.routeName} — showing fixed schedule fallback.`, "warning");
+    });
+
+    sock.on("server:heartbeat", (hb) => {
+      if (hb?.serverTimeMs) {
+        setNowMs(hb.serverTimeMs);
+        setCountdown(hb.intervalSec || PING_INTERVAL_SEC);
+      }
+    });
+
     sock.on("trip:status", (payload) => {
       if (!payload?.routeId || !payload?.trip) return;
       setState((prev) => ({

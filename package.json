@@ -1,0 +1,18 @@
+{
+  "name": "cleanward-garbage-tracker",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "description": "CleanWard Municipal Garbage Collection Tracker (PRD Version 2) — React Frontend + Node/Express/Socket.IO Live Server.",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "install:all": "npm --prefix cleanward-backend install && npm --prefix cleanward-frontend install",
+    "build": "npm --prefix cleanward-frontend run build",
+    "start": "npm --prefix cleanward-backend start",
+    "start:live": "npm run build && npm start",
+    "test": "npm --prefix cleanward-backend test"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}

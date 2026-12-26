@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: cleanward-garbage-tracker
+    runtime: node
+    plan: free
+    buildCommand: npm --prefix cleanward-backend install && npm --prefix cleanward-frontend install && npm --prefix cleanward-frontend run build
+    startCommand: npm --prefix cleanward-backend start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SERVE_FRONTEND
+        value: "true"
+      - key: LIVE_TICK_ENABLED
+        value: "true"
+      - key: LIVE_SIMULATION
+        value: "true"
+      - key: PING_INTERVAL_SEC
+        value: "30"
+      - key: STALE_THRESHOLD_SEC
+        value: "120"
+      - key: SLA_HOURS
+        value: "48"
+      - key: DEMO_OTP_ENABLED
+        value: "true"
+      - key: DEMO_OTP
+        value: "482910"
+      - key: DB_CLIENT
+        value: json
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: "*"

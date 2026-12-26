@@ -9,6 +9,7 @@ import {
   predictArrival
 } from "../services/etaService.js";
 import { openApiSpec } from "../docs/openapi.js";
+import { getLiveStatus } from "../realtime/liveTracker.js";
 
 const router = Router();
 
@@ -50,6 +51,13 @@ router.get("/config", (_req, res) => {
 
 router.get("/docs", (_req, res) => {
   res.json(openApiSpec);
+});
+
+router.get("/live/status", (_req, res) => {
+  res.json({
+    ok: true,
+    data: getLiveStatus()
+  });
 });
 
 // ── Areas & Weekly Schedules (Public, No Login Required) ─

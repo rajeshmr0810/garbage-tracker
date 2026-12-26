@@ -1,8 +1,9 @@
 import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import { env } from "./config/env.js";
+import { env, ROOT_DIR } from "./config/env.js";
 import { store } from "./db/store.js";
 import { errorHandler, notFoundHandler } from "./utils/errors.js";
 import publicRoutes from "./routes/publicRoutes.js";
@@ -18,10 +19,11 @@ export function createApp() {
   const app = express();
   app.set("trust proxy", 1);
 
-  // Security headers
+  // Security headers (relaxed CSP so built React app & base64 photo previews render cleanly)
   app.use(
     helmet({
-      crossOriginResourcePolicy: { policy: "cross-origin" }
+      crossOriginResourcePolicy: { policy: "cross-origin" },
+      contentSecurityPolicy: false
     })
   );
 
@@ -51,16 +53,26 @@ export function createApp() {
   // Static photo uploads
   app.use("/uploads", express.static(env.uploadDir));
 
-  // Root banner
-  app.get("/", (_req, res) => {
-    res.json({
-      ok: true,
-      name: "CleanWard Backend API",
-      version: "2.0.0",
-      docs: "/api/v1/docs",
-      health: "/api/v1/health"
+  const frontendDistDir = path.resolve(
+    ROOT_DIR,
+    process.env.FRONTEND_DIST_DIR || "../cleanward-frontend/dist"
+  );
+  const serveFrontend =
+    process.env.SERVE_FRONTEND !== "false" && fs.existsSync(path.join(frontendDistDir, "index.html"));
+
+  // Root banner (only when not serving the built React frontend)
+  if (!serveFrontend) {
+    app.get("/", (_req, res) => {
+      res.json({
+        ok: true,
+        name: "CleanWard Live Server",
+        version: "2.0.0",
+        docs: "/api/v1/docs",
+        health: "/api/v1/health",
+        liveStatus: "/api/v1/live/status"
+      });
     });
-  });
+  }
 
   // API v1 routers
   app.use("/api/v1", publicRoutes);
@@ -68,6 +80,14 @@ export function createApp() {
   app.use("/api/v1/resident", residentRoutes);
   app.use("/api/v1/driver", driverRoutes);
   app.use("/api/v1/admin", adminRoutes);
+
+  // Serve built React SPA on the same live server (production / single-command mode)
+  if (serveFrontend) {
+    app.use(express.static(frontendDistDir));
+    app.get(/^\/(?!api|uploads|socket\.io).*/, (_req, res) => {
+      res.sendFile(path.join(frontendDistDir, "index.html"));
+    });
+  }
 
   // 404 & central error handling
   app.use(notFoundHandler);
