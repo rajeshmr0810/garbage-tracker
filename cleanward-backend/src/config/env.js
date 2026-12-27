@@ -36,6 +36,7 @@ export const env = {
   twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || "",
   twilioFromNumber: process.env.TWILIO_FROM_NUMBER || "",
   fast2SmsApiKey: process.env.FAST2SMS_API_KEY || "",
+  fast2SmsRoute: (process.env.FAST2SMS_ROUTE || "otp").toLowerCase(),
   msg91AuthKey: process.env.MSG91_API_KEY || process.env.MSG91_AUTH_KEY || "",
   msg91TemplateId: process.env.MSG91_TEMPLATE_ID || "",
   resendApiKey: process.env.RESEND_API_KEY || "",

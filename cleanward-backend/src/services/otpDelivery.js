@@ -80,17 +80,27 @@ export async function deliverSmsOtp(phone, code, purpose = "verification") {
       );
     }
     const digits10 = String(phone).replace(/\D/g, "").slice(-10);
+    const bodyPayload =
+      env.fast2SmsRoute === "q"
+        ? {
+            route: "q",
+            message,
+            language: "english",
+            flash: 0,
+            numbers: digits10
+          }
+        : {
+            route: "otp",
+            variables_values: String(code),
+            numbers: digits10
+          };
     const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
       method: "POST",
       headers: {
         authorization: env.fast2SmsApiKey,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        route: "otp",
-        variables_values: String(code),
-        numbers: digits10
-      })
+      body: JSON.stringify(bodyPayload)
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok || payload.return === false) {
