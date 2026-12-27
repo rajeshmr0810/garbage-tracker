@@ -16,13 +16,22 @@ import ToastStack from "./components/Toast.jsx";
 import ResidentView from "./components/ResidentView.jsx";
 import DriverView from "./components/DriverView.jsx";
 import AdminView from "./components/AdminView.jsx";
+import RolePortal from "./components/RolePortal.jsx";
 import {
-  DEMO_OTP, PING_INTERVAL_SEC, STORAGE_KEY, appendAudit, buildDefaultState, getRouteStops, isTripStale
+  PING_INTERVAL_SEC, STORAGE_KEY, appendAudit, buildDefaultState, getRouteStops, isTripStale
 } from "./data/seedData.js";
 import {
-  adminApi, driverApi, getToken, publicApi, residentApi
+  adminApi, clearToken, driverApi, getToken, publicApi, residentApi
 } from "./lib/api.js";
 import { connectSocket, disconnectSocket } from "./lib/socket.js";
+
+function parsePortalFromPath(pathname) {
+  const clean = String(pathname || "/").toLowerCase().replace(/\/+$/, "") || "/";
+  if (clean === "/resident") return "resident";
+  if (clean === "/driver") return "driver";
+  if (clean === "/admin") return "admin";
+  return null;
+}
 
 function loadInitialState() {
   try {
@@ -44,7 +53,14 @@ function loadInitialState() {
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [themeId, setThemeId] = useState(getInitialThemeId);
-  const [state, setState] = useState(loadInitialState);
+  const [activePortal, setActivePortal] = useState(() =>
+    typeof window !== "undefined" ? parsePortalFromPath(window.location.pathname) : null
+  );
+  const [state, setState] = useState(() => {
+    const initial = loadInitialState();
+    const fromUrl = typeof window !== "undefined" ? parsePortalFromPath(window.location.pathname) : null;
+    return fromUrl ? { ...initial, role: fromUrl } : initial;
+  });
   const [nowMs, setNowMs] = useState(Date.now());
   const [countdown, setCountdown] = useState(PING_INTERVAL_SEC);
   const [browserOffline, setBrowserOffline] = useState(
@@ -128,30 +144,30 @@ export default function App() {
       }
 
       setState((prev) => {
-        const mergedVehicles = [...prev.vehicles];
-        routeVehicles.forEach((rv) => {
-          const idx = mergedVehicles.findIndex((x) => x.id === rv.id);
-          if (idx >= 0) mergedVehicles[idx] = { ...mergedVehicles[idx], ...rv };
-          else mergedVehicles.push(rv);
-        });
+        const nextVehicles = routeVehicles.length
+          ? routeVehicles.map((rv) => {
+              const existing = prev.vehicles.find((x) => x.id === rv.id);
+              return existing ? { ...existing, ...rv } : rv;
+            })
+          : prev.vehicles.filter((x) => !x.assignedRouteId);
 
         const nextSelectedAreaId = apiAreas.some((a) => a.id === prev.selectedAreaId)
           ? prev.selectedAreaId
-          : apiAreas[0]?.id || prev.selectedAreaId;
+          : apiAreas[0]?.id || "";
 
         return {
           ...prev,
           geofenceAutoComplete:
             cfgRes.data?.geofenceAutoComplete ?? prev.geofenceAutoComplete,
-          areas: apiAreas.length ? apiAreas : prev.areas,
+          areas: apiAreas,
           selectedAreaId: nextSelectedAreaId,
-          routes: cleanRoutes.length ? cleanRoutes : prev.routes,
-          trips: Object.keys(tripsMap).length ? { ...prev.trips, ...tripsMap } : prev.trips,
-          vehicles: mergedVehicles,
-          notices: noticesRes.data || prev.notices,
-          pickupConfirmations: pcRes.data || prev.pickupConfirmations,
-          overflowReports: ovfRes.data || prev.overflowReports,
-          ratings: ratingsRes.data || prev.ratings,
+          routes: cleanRoutes,
+          trips: tripsMap,
+          vehicles: getToken("admin") ? prev.vehicles : nextVehicles,
+          notices: noticesRes.data || [],
+          pickupConfirmations: pcRes.data || [],
+          overflowReports: ovfRes.data || [],
+          ratings: ratingsRes.data || [],
           weeklySchedule:
             scheduleData?.area?.id
               ? { ...prev.weeklySchedule, [scheduleData.area.id]: scheduleData.weeklySchedule }
@@ -176,8 +192,14 @@ export default function App() {
         ...prev,
         complaints: res.data || prev.complaints
       }));
-    } catch {
-      // ignore if token expired or offline
+    } catch (err) {
+      if (err?.status === 401) {
+        clearToken("resident");
+        setState((prev) => ({
+          ...prev,
+          session: { ...prev.session, residentPhone: null }
+        }));
+      }
     }
   }, []);
 
@@ -208,7 +230,10 @@ export default function App() {
 
         const nextAreas =
           stops && stops.length
-            ? prev.areas.map((a) => stops.find((s) => s.id === a.id) || a)
+            ? [
+                ...prev.areas.filter((a) => a.routeId !== route?.id),
+                ...stops
+              ]
             : prev.areas;
 
         return {
@@ -223,8 +248,14 @@ export default function App() {
           vehicleIssues: vehicleIssues || prev.vehicleIssues
         };
       });
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err?.status === 401) {
+        clearToken("driver");
+        setState((prev) => ({
+          ...prev,
+          session: { ...prev.session, driverId: null }
+        }));
+      }
     }
   }, []);
 
@@ -254,29 +285,35 @@ export default function App() {
 
         return {
           ...prev,
-          routes: cleanRoutes.length ? cleanRoutes : prev.routes,
+          routes: cleanRoutes,
           trips: tripsMap,
-          vehicles: vehRes.data || prev.vehicles,
-          drivers: anaRes.data?.drivers || prev.drivers,
-          complaints: cmpRes.data || prev.complaints,
-          notices: notRes.data || prev.notices,
-          auditLog: audRes.data || prev.auditLog,
-          vehicleIssues: monRes.data?.openVehicleIssues
-            ? (() => {
-                const map = new Map(prev.vehicleIssues.map((x) => [x.id, x]));
-                monRes.data.openVehicleIssues.forEach((x) => map.set(x.id, x));
-                return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-              })()
-            : prev.vehicleIssues,
-          backupLogs: monRes.data?.backupLogs || prev.backupLogs,
-          pickupConfirmations: anaRes.data?.pickupVerification?.items || prev.pickupConfirmations,
-          adminAnalytics: anaRes.data || prev.adminAnalytics,
-          pilotChecklist: opsRes.data || prev.pilotChecklist
+          vehicles: vehRes.data || [],
+          drivers: monRes.data?.drivers || anaRes.data?.drivers || [],
+          complaints: cmpRes.data || [],
+          notices: notRes.data || [],
+          auditLog: audRes.data || [],
+          vehicleIssues: monRes.data?.openVehicleIssues || [],
+          backupLogs: monRes.data?.backupLogs || [],
+          pickupConfirmations: anaRes.data?.pickupVerification?.items || [],
+          adminAnalytics: anaRes.data || null,
+          pilotChecklist: opsRes.data || []
         };
       });
       setBackendConnected(true);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err?.status === 401) {
+        clearToken("admin");
+        setState((prev) => ({
+          ...prev,
+          session: {
+            ...prev.session,
+            adminEmail: null,
+            adminName: null,
+            adminRole: null,
+            adminWard: null
+          }
+        }));
+      }
     }
   }, []);
 
@@ -510,6 +547,24 @@ export default function App() {
       });
     });
 
+    sock.on("notice:updated", (notice) => {
+      if (!notice?.id) return;
+      setState((prev) => ({
+        ...prev,
+        notices: prev.notices.some((n) => n.id === notice.id)
+          ? prev.notices.map((n) => (n.id === notice.id ? notice : n))
+          : [notice, ...prev.notices]
+      }));
+    });
+
+    sock.on("notice:deleted", (payload) => {
+      if (!payload?.id) return;
+      setState((prev) => ({
+        ...prev,
+        notices: prev.notices.filter((n) => n.id !== payload.id)
+      }));
+    });
+
     sock.on("audit:entry", (entry) => {
       if (!entry?.id) return;
       setState((prev) => {
@@ -713,6 +768,7 @@ export default function App() {
           status: q.status,
           note: q.note,
           delayMinutes: q.delayMinutes,
+          delayReason: q.delayReason,
           lat: q.lat,
           lng: q.lng,
           createdAt: q.createdAt
@@ -724,6 +780,10 @@ export default function App() {
         addToast(`Synced ${appliedCount} queued update${appliedCount !== 1 ? "s" : ""} to backend.`, "success");
         return;
       } catch (err) {
+        if (err?.status === 401) {
+          clearToken("driver");
+          setState((p) => ({ ...p, session: { ...p.session, driverId: null } }));
+        }
         addToast(`Sync failed: ${err.message}`, "danger");
         return;
       }
@@ -743,13 +803,13 @@ export default function App() {
     }
   }, [state.offlineQueue, handleSyncQueue]);
 
-  const resetDemo = () => {
+  const resetLocalCache = () => {
     localStorage.removeItem(STORAGE_KEY);
     setState(buildDefaultState());
     setCountdown(PING_INTERVAL_SEC);
     setShowInfo(false);
     refreshPublicState();
-    addToast("Local view reset and refreshed from backend.", "success");
+    addToast("Local view refreshed from backend.", "success");
   };
 
   const residentMobileTabs = [
@@ -766,53 +826,99 @@ export default function App() {
     { id: "health", label: "Health", icon: <WrenchIcon /> }
   ];
 
-  const hasBnav = state.role === "resident" || (state.role === "driver" && Boolean(state.session.driverId));
-  const activeMobileTabs = state.role === "resident" ? residentMobileTabs : state.role === "driver" && state.session.driverId ? driverMobileTabs : [];
+  const navigateToPortal = useCallback((portal) => {
+    const nextPath = portal ? `/${portal}` : "/";
+    if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
+      window.history.pushState({}, "", nextPath);
+    }
+    setActivePortal(portal);
+    if (portal) {
+      setState((p) => ({ ...p, role: portal }));
+    }
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const portal = parsePortalFromPath(window.location.pathname);
+      setActivePortal(portal);
+      if (portal) {
+        setState((p) => ({ ...p, role: portal }));
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const hasBnav =
+    activePortal === "resident" ||
+    (activePortal === "driver" && Boolean(state.session.driverId));
+  const activeMobileTabs =
+    activePortal === "resident"
+      ? residentMobileTabs
+      : activePortal === "driver" && state.session.driverId
+      ? driverMobileTabs
+      : [];
 
   if (loading) {
     return <Preloader onDone={() => setLoading(false)} />;
   }
+
+  const portalLabel =
+    activePortal === "resident"
+      ? "Resident Portal"
+      : activePortal === "driver"
+      ? "Driver Portal"
+      : activePortal === "admin"
+      ? "Admin Portal"
+      : null;
 
   return (
     <>
       <MouseTrail themeId={themeId} />
       <Background themeId={themeId} />
       <header className="topbar">
-        <div className="brand">
+        <button
+          type="button"
+          className="brand"
+          onClick={() => navigateToPortal(null)}
+          style={{ background: "none", border: 0, padding: 0, cursor: "pointer", textAlign: "left" }}
+          title="Return to portal selection"
+        >
           <div className="brand-mark"><TruckIcon size={20} /></div>
           <div className="brand-text">
             <div className="brand-name">
               <MagneticWord>CleanWard</MagneticWord>
             </div>
-            <div className="brand-sub">React · Municipal Collection Tracker</div>
+            <div className="brand-sub">{portalLabel || "Municipal Collection Tracker"}</div>
           </div>
-        </div>
+        </button>
 
-        <nav className="role-switcher" aria-label="Switch user role">
-          {["resident", "driver", "admin"].map((role) => (
+        {activePortal ? (
+          <div className="row-wrap" style={{ gap: 8 }}>
+            <span className="badge green" style={{ fontSize: 12.5, padding: "6px 12px" }}>
+              {portalLabel}
+            </span>
             <button
-              key={role}
-              className={`role-btn ${state.role === role ? "active" : ""}`}
-              onClick={() => {
-                setState((p) => ({ ...p, role }));
-                window.scrollTo({ top: 0, behavior: "smooth" });
-              }}
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => navigateToPortal(null)}
             >
-              <MagneticWord>{role[0].toUpperCase() + role.slice(1)}</MagneticWord>
+              ← Portals
             </button>
-          ))}
-        </nav>
+          </div>
+        ) : (
+          <div className="badge gray" style={{ fontSize: 12, padding: "6px 12px" }}>
+            Select a role to enter
+          </div>
+        )}
 
         <div className="topbar-right">
           <div
             className={`net-pill ${offline ? "offline" : "live"}`}
-            title={
-              backendConnected
-                ? socketConnected
-                  ? "Connected to backend API & live Socket.IO"
-                  : "Connected to backend API (HTTP polling)"
-                : "Backend unreachable — showing local fallback data"
-            }
+            title={offline ? "Offline" : backendConnected ? "Live tracking active" : "Offline"}
           >
             <span className={`dot ${!offline && state.autoLive ? "pulse" : ""}`} />
             <span className="net-label">
@@ -822,17 +928,16 @@ export default function App() {
                 ? state.autoLive
                   ? `${socketConnected ? "Live WS" : "API Live"} · ${countdown}s`
                   : "API Paused"
-                : state.autoLive
-                ? `Demo · ${countdown}s`
-                : "Paused"}
+                : "Offline"}
             </span>
           </div>
           <ThemeSwitcher themeId={themeId} onChange={handleThemeChange} />
         </div>
       </header>
 
-      <main className={`shell ${state.role === "admin" ? "admin-mode" : ""} ${hasBnav ? "has-bnav" : ""}`}>
-        {state.role === "resident" && (
+      <main className={`shell ${activePortal === "admin" ? "admin-mode" : ""} ${hasBnav ? "has-bnav" : ""}`}>
+        {!activePortal && <RolePortal onSelect={navigateToPortal} />}
+        {activePortal === "resident" && (
           <ResidentView
             state={state}
             setState={setState}
@@ -847,7 +952,7 @@ export default function App() {
             addToast={addToast}
           />
         )}
-        {state.role === "driver" && (
+        {activePortal === "driver" && (
           <DriverView
             state={state}
             setState={setState}
@@ -862,7 +967,7 @@ export default function App() {
             addToast={addToast}
           />
         )}
-        {state.role === "admin" && (
+        {activePortal === "admin" && (
           <AdminView
             state={state}
             setState={setState}
@@ -874,26 +979,19 @@ export default function App() {
           />
         )}
 
-        <footer className="footer-note">
-          <span><MagneticWord tag="span">CleanWard React Frontend · PRD v2 (Dec 26, 2026) · Connected to Node/Express/Socket.IO API</MagneticWord></span>
-          <div className="row-wrap">
-            <button className="btn btn-ghost btn-sm" onClick={() => setShowInfo(true)}><MagneticWord>Scope & Demo Tips</MagneticWord></button>
-            <button className="btn btn-ghost btn-sm" onClick={resetDemo}><MagneticWord>Reset Demo</MagneticWord></button>
-          </div>
-        </footer>
       </main>
 
       {hasBnav && (
         <nav className="bottom-nav show-mobile" aria-label="Mobile navigation">
           {activeMobileTabs.map((t) => {
-            const activeTab = state.role === "resident" ? state.residentTab : state.driverTab;
+            const activeTab = activePortal === "resident" ? state.residentTab : state.driverTab;
             return (
               <button
                 key={t.id}
                 className={`bnav-btn ${activeTab === t.id ? "active" : ""}`}
                 onClick={() =>
                   setState((p) =>
-                    state.role === "resident" ? { ...p, residentTab: t.id } : { ...p, driverTab: t.id }
+                    activePortal === "resident" ? { ...p, residentTab: t.id } : { ...p, driverTab: t.id }
                   )
                 }
               >
@@ -904,33 +1002,6 @@ export default function App() {
             );
           })}
         </nav>
-      )}
-
-      {showInfo && (
-        <Modal
-          title="About CleanWard (PRD Version 2)"
-          onClose={() => setShowInfo(false)}
-          footer={
-            <>
-              <button className="btn btn-danger-soft btn-sm" onClick={resetDemo}>Reset Local Cache</button>
-              <button className="btn btn-primary btn-sm" onClick={() => setShowInfo(false)}>Done</button>
-            </>
-          }
-        >
-          <div className="stack-sm">
-            <p style={{ margin: 0, fontSize: 14 }}>
-              Built strictly with <strong>React 18 + Vite</strong> connected to the <strong>CleanWard Node.js + Express + Socket.IO backend</strong> (<code>/api/v1</code>).
-            </p>
-            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, color: "var(--text-secondary)" }}>
-              <li><strong>Resident:</strong> Public schedule & smart ETA, one-tap <em>Pickup Confirmation</em> prompt, installable PWA + push alert controls, and backend Phone OTP (<strong>{DEMO_OTP}</strong>) for complaints with 48h SLA tracking.</li>
-              <li><strong>Driver:</strong> Demo login <strong>DRV-104 / 1234</strong> with server-side <em>Geofence Auto-Complete</em>, Offline Mode & idempotent <code>/driver/sync</code> queue, and vehicle health reports.</li>
-              <li><strong>Admin:</strong> Two role logins — <strong>Ward Admin</strong> (<code>admin@ward14.gov.in</code>) and <strong>Senior Officer</strong> (<code>officer@municipal.gov.in</code>) — with overdue-first SLA timers, driver-vs-resident verification, audit log, backup assignment, analytics & CSV export.</li>
-            </ul>
-            <div className="help">
-              Status: <strong>{backendConnected ? (socketConnected ? "Connected (HTTP + WebSocket)" : "Connected (HTTP)") : "Backend offline — using local fallback"}</strong>.
-            </div>
-          </div>
-        </Modal>
       )}
 
       <ToastStack toasts={toasts} />

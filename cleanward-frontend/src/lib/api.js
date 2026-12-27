@@ -130,6 +130,24 @@ export const authApi = {
     apiFetch("/auth/driver/login", { method: "POST", body: { code, pin } }),
   adminLogin: (email, password) =>
     apiFetch("/auth/admin/login", { method: "POST", body: { email, password } }),
+  adminForgotPassword: (identifier) =>
+    apiFetch("/auth/admin/forgot-password", { method: "POST", body: { identifier } }),
+  adminVerifyResetOtp: (identifier, otp) =>
+    apiFetch("/auth/admin/verify-reset-otp", { method: "POST", body: { identifier, otp } }),
+  adminResetPassword: (payload) =>
+    apiFetch("/auth/admin/reset-password", {
+      method: "POST",
+      body: payload
+    }),
+  driverForgotPin: (identifier) =>
+    apiFetch("/auth/driver/forgot-pin", { method: "POST", body: { identifier } }),
+  driverVerifyResetOtp: (identifier, otp) =>
+    apiFetch("/auth/driver/verify-reset-otp", { method: "POST", body: { identifier, otp } }),
+  driverResetPin: (payload) =>
+    apiFetch("/auth/driver/reset-pin", {
+      method: "POST",
+      body: payload
+    }),
   me: (tokenRole) => apiFetch("/auth/me", { tokenRole }),
   logout: () => apiFetch("/auth/logout", { method: "POST" })
 };
@@ -159,6 +177,7 @@ export const driverApi = {
   getMyRoute: () => apiFetch("/driver/me/route", { tokenRole: "driver" }),
   startTrip: () => apiFetch("/driver/trip/start", { method: "POST", tokenRole: "driver" }),
   stopTrip: () => apiFetch("/driver/trip/stop", { method: "POST", tokenRole: "driver" }),
+  resetTrip: () => apiFetch("/driver/trip/reset", { method: "POST", tokenRole: "driver" }),
   setLocationSharing: (enabled) =>
     apiFetch("/driver/trip/location-sharing", {
       method: "PATCH",
@@ -207,6 +226,54 @@ export const adminApi = {
   getVehicles: () => apiFetch("/admin/vehicles", { tokenRole: "admin" }),
   createVehicle: (data) =>
     apiFetch("/admin/vehicles", { method: "POST", body: data, tokenRole: "admin" }),
+  updateVehicle: (id, data) =>
+    apiFetch(`/admin/vehicles/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: data,
+      tokenRole: "admin"
+    }),
+  deleteVehicle: (id) =>
+    apiFetch(`/admin/vehicles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      tokenRole: "admin"
+    }),
+  getDrivers: () => apiFetch("/admin/drivers", { tokenRole: "admin" }),
+  createDriver: (data) =>
+    apiFetch("/admin/drivers", { method: "POST", body: data, tokenRole: "admin" }),
+  updateDriver: (id, data) =>
+    apiFetch(`/admin/drivers/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: data,
+      tokenRole: "admin"
+    }),
+  deleteDriver: (id) =>
+    apiFetch(`/admin/drivers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      tokenRole: "admin"
+    }),
+  getRoutes: () => apiFetch("/admin/routes", { tokenRole: "admin" }),
+  createRoute: (data) =>
+    apiFetch("/admin/routes", { method: "POST", body: data, tokenRole: "admin" }),
+  updateRoute: (id, data) =>
+    apiFetch(`/admin/routes/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: data,
+      tokenRole: "admin"
+    }),
+  deleteRoute: (id) =>
+    apiFetch(`/admin/routes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      tokenRole: "admin"
+    }),
+  reorderRouteStops: (routeId, areaIds) =>
+    apiFetch(`/admin/routes/${encodeURIComponent(routeId)}/reorder-stops`, {
+      method: "PATCH",
+      body: { areaIds },
+      tokenRole: "admin"
+    }),
+  getAdmins: () => apiFetch("/admin/admins", { tokenRole: "admin" }),
+  createAdmin: (data) =>
+    apiFetch("/admin/admins", { method: "POST", body: data, tokenRole: "admin" }),
   resolveVehicleIssue: (id) =>
     apiFetch(`/admin/vehicle-issues/${encodeURIComponent(id)}/resolve`, {
       method: "PATCH",
@@ -224,6 +291,11 @@ export const adminApi = {
     apiFetch(`/admin/areas/${encodeURIComponent(areaId)}`, {
       method: "PATCH",
       body: data,
+      tokenRole: "admin"
+    }),
+  deleteArea: (areaId) =>
+    apiFetch(`/admin/areas/${encodeURIComponent(areaId)}`, {
+      method: "DELETE",
       tokenRole: "admin"
     }),
   setGeofenceSetting: (geofenceAutoComplete) =>

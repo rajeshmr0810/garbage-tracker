@@ -6,7 +6,7 @@ import {
 import Modal from "./Modal.jsx";
 import WardMap from "./WardMap.jsx";
 import {
-  DEMO_OTP, SLA_HOURS, appendAudit, compressImageFile, defaultWeek, fmtAgo, fmtClock, fmtClockSec,
+  SLA_HOURS, appendAudit, compressImageFile, defaultWeek, fmtAgo, fmtClock, fmtClockSec,
   getComplaintSla, getRouteStops, nextCodeId, predictArrival, sortComplaintsBySla, todayISO
 } from "../data/seedData.js";
 import {
@@ -33,9 +33,10 @@ export default function ResidentView({
   const [showComplaintModal, setShowComplaintModal] = useState(false);
   const [showPushModal, setShowPushModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
-  const [otpPhone, setOtpPhone] = useState("9845012345");
+  const [otpPhone, setOtpPhone] = useState("");
   const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState(DEMO_OTP);
+  const [otpCode, setOtpCode] = useState("");
+  const [devResidentOtp, setDevResidentOtp] = useState("");
 
   const [cForm, setCForm] = useState({
     areaId: state.selectedAreaId,
@@ -61,23 +62,38 @@ export default function ResidentView({
     comment: ""
   });
 
-  const area = state.areas.find((a) => a.id === state.selectedAreaId) || state.areas[0];
-  const route = state.routes.find((r) => r.id === area.routeId);
+  const area = state.areas.find((a) => a.id === state.selectedAreaId) || state.areas[0] || null;
+  const route = area ? state.routes.find((r) => r.id === area.routeId) : null;
   const vehicle = route ? state.vehicles.find((v) => v.id === route.vehicleId) : null;
   const driver = route ? state.drivers.find((d) => d.id === route.driverId) : null;
-  const trip = state.trips[area.routeId];
-  const eta = predictArrival(state, area, nowMs);
-  const stops = getRouteStops(state.areas, area.routeId);
+  const trip = area ? state.trips[area.routeId] : null;
+  const eta = area ? predictArrival(state, area, nowMs) : null;
+  const stops = area ? getRouteStops(state.areas, area.routeId) : [];
   const wardNotices = state.notices.filter(
-    (n) => n.active && (n.ward === "All Wards" || n.ward === area.ward)
+    (n) => n.active && (n.ward === "All Wards" || (area && n.ward === area.ward))
   );
+
+  if (!area) {
+    return (
+      <div className="card" style={{ maxWidth: 640, margin: "28px auto", textAlign: "center", padding: 32 }}>
+        <div className="empty">
+          <TruckIcon size={32} />
+          <h4>No collection areas configured yet</h4>
+          <p>Sign in as <strong>Admin</strong> to add your fleet vehicles, drivers, routes, and collection areas. Once configured, residents can track live trucks, view schedules, and submit reports here.</p>
+        </div>
+        <p className="help" style={{ marginTop: 10 }}>
+          An administrator must configure fleet routes and collection areas at <code>/admin</code> first.
+        </p>
+      </div>
+    );
+  }
 
   const tabs = [
     { id: "today", label: "Today & ETA", icon: <TruckIcon /> },
     { id: "schedule", label: "Schedule", icon: <CalendarIcon /> },
     { id: "complaints", label: "Complaints", icon: <AlertIcon />, count: state.complaints.length },
-    { id: "overflow", label: "Overflow", icon: <DumpIcon />, phase: "P2" },
-    { id: "rate", label: "Rate", icon: <StarIcon />, phase: "P2" }
+    { id: "overflow", label: "Overflow", icon: <DumpIcon /> },
+    { id: "rate", label: "Rate", icon: <StarIcon /> }
   ];
 
   const openComplaintFlow = () => {
@@ -100,9 +116,14 @@ export default function ResidentView({
     if (backendConnected) {
       try {
         const res = await authApi.sendResidentOtp(digits);
-        if (res.data?.demoHint) setOtpCode(res.data.demoHint);
+        setDevResidentOtp(res.data?.devOtp || "");
         setOtpSent(true);
-        addToast("OTP sent from backend!", "success");
+        addToast(
+          res.data?.devOtp
+            ? "OTP generated! (Shown in modal for dev testing.)"
+            : "OTP sent. Check your messages or server log.",
+          "success"
+        );
       } catch (err) {
         addToast(err.message || "Failed to send OTP.", "danger");
       }
@@ -125,14 +146,11 @@ export default function ResidentView({
         addToast("Mobile number verified!", "success");
         if (onRefreshComplaints) onRefreshComplaints();
       } catch (err) {
-        addToast(err.message || `Invalid OTP. Use demo code ${DEMO_OTP}.`, "danger");
+        addToast(err.message || "Invalid OTP code.", "danger");
       }
       return;
     }
-    if (otpCode.trim() !== DEMO_OTP) {
-      addToast(`Invalid OTP. Use demo code ${DEMO_OTP}.`, "danger");
-      return;
-    }
+    addToast("Backend connection required to verify OTP.", "warning");
     setState((prev) => ({ ...prev, session: { ...prev.session, residentPhone: otpPhone } }));
     setShowOtpModal(false);
     setShowComplaintModal(true);
@@ -338,12 +356,29 @@ export default function ResidentView({
 
   const handleCaptureGps = () => {
     const target = state.areas.find((a) => a.id === oForm.areaId) || area;
-    const gps = {
-      lat: target.lat + (Math.random() - 0.5) * 0.0022,
-      lng: target.lng + (Math.random() - 0.5) * 0.0022
+    const useFallback = (msg) => {
+      const gps = {
+        lat: target.lat + (Math.random() - 0.5) * 0.0022,
+        lng: target.lng + (Math.random() - 0.5) * 0.0022
+      };
+      setOForm((f) => ({ ...f, gps }));
+      addToast(msg, "warning");
     };
-    setOForm((f) => ({ ...f, gps }));
-    addToast("GPS location pinned (permission granted).", "success");
+    if (typeof navigator !== "undefined" && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setOForm((f) => ({
+            ...f,
+            gps: { lat: pos.coords.latitude, lng: pos.coords.longitude }
+          }));
+          addToast("Live GPS location captured!", "success");
+        },
+        () => useFallback("GPS permission denied — pinned near selected area."),
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+      );
+    } else {
+      useFallback("GPS unavailable — pinned near selected area.");
+    }
   };
 
   const handleSubmitOverflow = async (e) => {
@@ -507,7 +542,6 @@ export default function ResidentView({
               {t.icon}
               <span>{t.label}</span>
               {t.count != null && <span className="tab-count">{t.count}</span>}
-              {t.phase && <span className="phase-tag">{t.phase}</span>}
             </button>
           ))}
         </div>
@@ -632,13 +666,11 @@ export default function ResidentView({
               </div>
             )}
 
-            {/* NEW PRD v2: Pickup Confirmation Prompt (Phase 2) */}
             <div className={`card compact pickup-confirm-card ${myTodayConfirmation?.mismatch ? "mismatch" : ""}`}>
               <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
                 <div>
                   <div className="row-wrap">
                     <strong style={{ fontSize: 14 }}>Was your waste collected today?</strong>
-                    <span className="phase-tag">P2</span>
                     {areaCompleted && stopStateForArea.autoCompleted && (
                       <span className="badge blue" style={{ fontSize: 10.5 }}>Geofence passed</span>
                     )}
@@ -684,7 +716,6 @@ export default function ResidentView({
               )}
             </div>
 
-            {/* NEW PRD v2: Installable Web App & Free Push Alerts (Phase 2) */}
             <div className="card compact pwa-bar">
               <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
                 <div className="row" style={{ gap: 10 }}>
@@ -692,10 +723,9 @@ export default function ResidentView({
                   <div>
                     <div className="row-wrap">
                       <strong style={{ fontSize: 13.5 }}>Install App & Push Alerts</strong>
-                      <span className="phase-tag">P2</span>
                       {state.pushPrefs.enabled && <span className="badge green" style={{ fontSize: 10.5 }}>Alerts On</span>}
                     </div>
-                    <div className="help">Free web push for arrivals & delays — works before paid SMS rolls out.</div>
+                    <div className="help">Get instant browser notifications for arrivals & delays.</div>
                   </div>
                 </div>
                 <div className="row-wrap">
@@ -778,28 +808,6 @@ export default function ResidentView({
                 <button className="btn btn-secondary btn-sm" onClick={() => setState((p) => ({ ...p, residentTab: "rate" }))}>
                   <StarIcon /> Rate Service
                 </button>
-              </div>
-            </div>
-
-            <div className="card compact" style={{ background: "var(--surface-muted)" }}>
-              <div className="between" style={{ marginBottom: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>COMING LATER (ROADMAP)</span>
-                <span className="phase-tag later">Later</span>
-              </div>
-              <div className="roadmap-strip">
-                {[
-                  "Community Confirmations",
-                  "Household QR Registration",
-                  "Accessibility & Low-Literacy Mode",
-                  "SMS / WhatsApp Alerts",
-                  "Evening Reminder",
-                  "Waste Sorting Guide",
-                  "Green Points",
-                  "Bulk Pickup",
-                  "Hindi & Regional Languages"
-                ].map((x) => (
-                  <span key={x} className="badge gray">{x}</span>
-                ))}
               </div>
             </div>
           </div>
@@ -914,7 +922,7 @@ export default function ResidentView({
           <div className="card">
             <div className="card-header">
               <div>
-                <h3 className="card-title">Report Overflowing Bin / Dumping <span className="phase-tag">Phase 2</span></h3>
+                <h3 className="card-title">Report Overflowing Bin / Dumping</h3>
                 <p className="card-sub">Attach a photo and GPS location. Reporter identity stays hidden on public reports.</p>
               </div>
             </div>
@@ -953,7 +961,21 @@ export default function ResidentView({
                 <div className="row-wrap">
                   <button type="button" className="btn btn-secondary btn-sm" onClick={handleCaptureGps}><PinIcon /> Capture GPS Pin</button>
                   <span className="help tabular">
-                    {oForm.gps ? `Captured: ${oForm.gps.lat.toFixed(5)}, ${oForm.gps.lng.toFixed(5)}` : "Not captured yet"}
+                    {oForm.gps ? (
+                      <>
+                        Captured: {oForm.gps.lat.toFixed(5)}, {oForm.gps.lng.toFixed(5)}{" "}
+                        <a
+                          href={`https://www.google.com/maps/search/?api=1&query=${oForm.gps.lat},${oForm.gps.lng}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ fontWeight: 700, marginLeft: 4 }}
+                        >
+                          View on Maps ↗
+                        </a>
+                      </>
+                    ) : (
+                      "Not captured yet"
+                    )}
                   </span>
                 </div>
               </div>
@@ -1011,7 +1033,7 @@ export default function ResidentView({
           <div className="card">
             <div className="card-header">
               <div>
-                <h3 className="card-title">Rate Today's Collection <span className="phase-tag">Phase 2</span></h3>
+                <h3 className="card-title">Rate Today's Collection</h3>
                 <p className="card-sub">Flag missed or incomplete service to improve ward accountability.</p>
               </div>
             </div>
@@ -1082,12 +1104,22 @@ export default function ResidentView({
             <button type="button" className="btn btn-secondary" onClick={handleSendOtp}>Send OTP</button>
             {otpSent && (
               <>
-                <div className="notice success" style={{ padding: "9px 12px" }}>
-                  <p>Demo OTP (simulated Firebase Auth): <strong className="tabular">{DEMO_OTP}</strong></p>
-                </div>
+                {devResidentOtp && (
+                  <div className="notice success" style={{ padding: "8px 12px" }}>
+                    <div style={{ flex: 1 }}>
+                      <p style={{ margin: 0 }}>
+                        <strong>Dev Mode OTP:</strong>{" "}
+                        <code className="tabular" style={{ fontSize: 15, fontWeight: 800 }}>{devResidentOtp}</code>
+                      </p>
+                    </div>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setOtpCode(devResidentOtp)}>
+                      Auto-fill
+                    </button>
+                  </div>
+                )}
                 <div className="field">
                   <label>Enter 6-digit OTP</label>
-                  <input type="text" maxLength={6} className="input tabular" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
+                  <input type="text" maxLength={6} className="input tabular" placeholder="6-digit code" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
                 </div>
                 <button type="button" className="btn btn-primary btn-lg" onClick={handleVerifyOtp}>Verify & Continue</button>
               </>
@@ -1160,7 +1192,7 @@ export default function ResidentView({
         </Modal>
       )}
       {showPushModal && (
-        <Modal title="Push Alert Preferences (Phase 2)" onClose={() => setShowPushModal(false)}>
+        <Modal title="Push Alert Preferences" onClose={() => setShowPushModal(false)}>
           <div className="stack-sm">
             <p className="card-sub" style={{ margin: 0 }}>
               Free browser push notifications for <strong>{area.name}</strong> before paid SMS/WhatsApp alerts arrive.

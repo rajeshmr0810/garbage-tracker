@@ -10,18 +10,25 @@ import {
 } from "../services/etaService.js";
 import { openApiSpec } from "../docs/openapi.js";
 import { getLiveStatus } from "../realtime/liveTracker.js";
+import { getCacheJson, getRedisStatus, setCacheJson } from "../cache/redisClient.js";
+import { getOtpDeliveryStatus } from "../services/otpDelivery.js";
 
 const router = Router();
 
 // ── Health & Runtime Config ───────────────────────────────
 router.get("/health", (_req, res) => {
   const state = store.getState();
+  const dbStatus = store.getStatus();
+  const redisStatus = getRedisStatus();
   res.json({
     ok: true,
     service: "cleanward-backend",
     version: "2.0.0",
     prdVersion: "Version 2 (Dec 26, 2026)",
-    dbClient: env.dbClient,
+    dbClient: dbStatus.activeBackend,
+    postgresConnected: dbStatus.postgresConnected,
+    redisConnected: redisStatus.connected,
+    otpDelivery: getOtpDeliveryStatus(),
     uptimeSec: Math.round(process.uptime()),
     counts: {
       areas: state.areas.length,
@@ -29,6 +36,20 @@ router.get("/health", (_req, res) => {
       vehicles: state.vehicles.length,
       activeTrips: state.routes.filter((r) => state.trips[r.id]?.active).length
     }
+  });
+});
+
+router.get("/db/status", (_req, res) => {
+  res.json({
+    ok: true,
+    data: store.getStatus()
+  });
+});
+
+router.get("/cache/status", (_req, res) => {
+  res.json({
+    ok: true,
+    data: getRedisStatus()
   });
 });
 
@@ -64,8 +85,14 @@ router.get("/live/status", (_req, res) => {
 router.get(
   "/areas",
   asyncHandler(async (req, res) => {
-    const state = store.getState();
     const { ward, routeId, q } = req.query;
+    const cacheKey = `cw:areas:${ward || ""}:${routeId || ""}:${q || ""}`;
+    const cached = await getCacheJson(cacheKey);
+    if (cached) {
+      return res.json({ ...cached, cached: true });
+    }
+
+    const state = store.getState();
     const search = String(q || "").trim().toLowerCase();
 
     const areas = state.areas
@@ -82,7 +109,9 @@ router.get(
         route: state.routes.find((r) => r.id === a.routeId) || null
       }));
 
-    res.json({ ok: true, data: areas });
+    const payload = { ok: true, data: areas };
+    await setCacheJson(cacheKey, payload);
+    res.json(payload);
   })
 );
 
@@ -144,9 +173,15 @@ router.get(
 router.get(
   "/routes",
   asyncHandler(async (req, res) => {
+    const { ward } = req.query;
+    const cacheKey = `cw:routes:${ward || ""}`;
+    const cached = await getCacheJson(cacheKey);
+    if (cached) {
+      return res.json({ ...cached, cached: true });
+    }
+
     const state = store.getState();
     const nowMs = Date.now();
-    const { ward } = req.query;
 
     const routes = state.routes
       .filter((r) => !ward || ward === "All Wards" || r.ward === ward)
@@ -168,7 +203,9 @@ router.get(
         };
       });
 
-    res.json({ ok: true, data: routes, serverTimeMs: nowMs });
+    const payload = { ok: true, data: routes, serverTimeMs: nowMs };
+    await setCacheJson(cacheKey, payload, 15);
+    res.json(payload);
   })
 );
 

@@ -1,10 +1,16 @@
+databases:
+  - name: cleanward-postgres
+    plan: free
+    databaseName: cleanward
+    user: cleanward
+
 services:
   - type: web
     name: cleanward-garbage-tracker
     runtime: node
     plan: free
     buildCommand: npm --prefix cleanward-backend install && npm --prefix cleanward-frontend install && npm --prefix cleanward-frontend run build
-    startCommand: npm --prefix cleanward-backend start
+    startCommand: npm --prefix cleanward-backend run db:migrate && npm --prefix cleanward-backend start
     healthCheckPath: /api/v1/health
     envVars:
       - key: NODE_ENV
@@ -26,7 +32,11 @@ services:
       - key: DEMO_OTP
         value: "482910"
       - key: DB_CLIENT
-        value: json
+        value: postgres
+      - key: DATABASE_URL
+        fromDatabase:
+          name: cleanward-postgres
+          property: connectionString
       - key: JWT_SECRET
         generateValue: true
       - key: CORS_ORIGINS

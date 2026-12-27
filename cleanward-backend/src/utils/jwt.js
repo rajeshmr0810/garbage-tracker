@@ -45,7 +45,10 @@ export function verifyJwt(token) {
   }
 
   try {
+    const header = JSON.parse(b64urlDecode(encodedHeader));
+    if (header?.alg !== "HS256" || header?.typ !== "JWT") return null;
     const payload = JSON.parse(b64urlDecode(encodedBody));
+    if (!payload || typeof payload !== "object" || !payload.sub) return null;
     if (payload.exp && Math.floor(Date.now() / 1000) > payload.exp) {
       return null;
     }

@@ -26,7 +26,20 @@ export const env = {
   databaseUrl: process.env.DATABASE_URL || "",
   jsonDbPath: path.resolve(ROOT_DIR, process.env.JSON_DB_PATH || "data/cleanward-db.json"),
 
+  redisEnabled: process.env.REDIS_ENABLED === "true" || Boolean(process.env.REDIS_URL),
+  redisUrl: process.env.REDIS_URL || "redis://localhost:6379",
+  cacheTtlSec: Number(process.env.CACHE_TTL_SEC || 20),
+
   smsProvider: (process.env.SMS_PROVIDER || "console").toLowerCase(),
+  defaultCountryCode: process.env.DEFAULT_COUNTRY_CODE || "+91",
+  twilioAccountSid: process.env.TWILIO_ACCOUNT_SID || "",
+  twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || "",
+  twilioFromNumber: process.env.TWILIO_FROM_NUMBER || "",
+  fast2SmsApiKey: process.env.FAST2SMS_API_KEY || "",
+  msg91AuthKey: process.env.MSG91_API_KEY || process.env.MSG91_AUTH_KEY || "",
+  msg91TemplateId: process.env.MSG91_TEMPLATE_ID || "",
+  resendApiKey: process.env.RESEND_API_KEY || "",
+  emailFrom: process.env.EMAIL_FROM || "CleanWard <onboarding@resend.dev>",
   demoOtpEnabled:
     process.env.DEMO_OTP_ENABLED != null
       ? process.env.DEMO_OTP_ENABLED === "true"

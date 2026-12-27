@@ -14,16 +14,43 @@ import { getRouteStops } from "../services/etaService.js";
 import { evaluateGeofence } from "../services/geofenceService.js";
 import { appendAudit } from "../services/auditService.js";
 import { dispatchPushAlert } from "../services/pushService.js";
+import { delCachePrefix } from "../cache/redisClient.js";
 import { emitEvent } from "../realtime/socket.js";
 
 const router = Router();
 
-// All driver endpoints require a valid driver JWT
+// All driver endpoints require a valid, active driver JWT
 router.use(...requireDriver);
 
-function getDriverContext(state, driverId) {
-  const driver = state.drivers.find((d) => d.id === driverId);
-  if (!driver) throw new AppError(404, "Driver record not found.", "NOT_FOUND");
+function ensureTripForRoute(state, route) {
+  if (!route) return null;
+  if (!state.trips) state.trips = {};
+  if (!state.trips[route.id]) {
+    state.trips[route.id] = {
+      active: false,
+      startedAt: null,
+      endedAt: null,
+      lastUpdated: null,
+      progress: 0,
+      delayMinutes: 0,
+      delayReason: "",
+      avgMinPerStop: 15,
+      locationSharing: true,
+      lastLat: null,
+      lastLng: null,
+      stopStatuses: {}
+    };
+  }
+  const trip = state.trips[route.id];
+  if (!trip.stopStatuses || typeof trip.stopStatuses !== "object") {
+    trip.stopStatuses = {};
+  }
+  return trip;
+}
+
+function getDriverContext(state, driverId, { createTrip = false } = {}) {
+  const driver = state.drivers.find((d) => d.id === driverId && d.active !== false);
+  if (!driver) throw new AppError(401, "Driver record not found or inactive.", "INVALID_TOKEN");
   const route =
     state.routes.find((r) => r.driverId === driver.id) ||
     state.routes.find((r) => r.id === driver.routeId) ||
@@ -31,7 +58,11 @@ function getDriverContext(state, driverId) {
   const vehicle = route
     ? state.vehicles.find((v) => v.id === route.vehicleId) || null
     : state.vehicles.find((v) => v.id === driver.vehicleId) || null;
-  const trip = route ? state.trips[route.id] || null : null;
+  const trip = route
+    ? createTrip
+      ? ensureTripForRoute(state, route)
+      : state.trips?.[route.id] || null
+    : null;
   return { driver, route, vehicle, trip };
 }
 
@@ -50,7 +81,24 @@ router.get(
         driver: safeDriver,
         route,
         vehicle,
-        trip,
+        trip: trip
+          ? { ...trip, stopStatuses: trip.stopStatuses || {} }
+          : route
+          ? {
+              active: false,
+              startedAt: null,
+              endedAt: null,
+              lastUpdated: null,
+              progress: 0,
+              delayMinutes: 0,
+              delayReason: "",
+              avgMinPerStop: 15,
+              locationSharing: true,
+              lastLat: null,
+              lastLng: null,
+              stopStatuses: {}
+            }
+          : null,
         stops,
         geofenceAutoComplete: state.settings.geofenceAutoComplete,
         vehicleIssues: state.vehicleIssues.filter((vi) => vi.driverId === driver.id)
@@ -59,12 +107,12 @@ router.get(
   })
 );
 
-// ── Start / Stop Trip ─────────────────────────────────────
+// ── Start / Stop / Reset Trip ─────────────────────────────
 router.post(
   "/trip/start",
   asyncHandler(async (req, res) => {
     const result = store.mutate((state) => {
-      const { driver, route, trip } = getDriverContext(state, req.user.sub);
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!route || !trip) throw new AppError(400, "No route assigned to this driver.", "NO_ROUTE");
 
       const now = Date.now();
@@ -84,6 +132,7 @@ router.post(
       return { route, trip, auditEntry };
     });
 
+    await delCachePrefix("cw:routes:");
     emitEvent("trip:status", { routeId: result.route.id, trip: result.trip }, [
       "admin",
       `route:${result.route.id}`,
@@ -98,7 +147,7 @@ router.post(
   "/trip/stop",
   asyncHandler(async (req, res) => {
     const result = store.mutate((state) => {
-      const { driver, route, trip } = getDriverContext(state, req.user.sub);
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!route || !trip) throw new AppError(400, "No route assigned to this driver.", "NO_ROUTE");
 
       const now = Date.now();
@@ -117,6 +166,52 @@ router.post(
       return { route, trip, auditEntry };
     });
 
+    await delCachePrefix("cw:routes:");
+    emitEvent("trip:status", { routeId: result.route.id, trip: result.trip }, [
+      "admin",
+      `route:${result.route.id}`,
+      `ward:${result.route.ward}`
+    ]);
+    emitEvent("audit:entry", result.auditEntry, ["admin"]);
+    res.json({ ok: true, data: result.trip });
+  })
+);
+
+router.post(
+  "/trip/reset",
+  asyncHandler(async (req, res) => {
+    const result = store.mutate((state) => {
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
+      if (!route || !trip) throw new AppError(400, "No route assigned to this driver.", "NO_ROUTE");
+
+      const stops = getRouteStops(state.areas, route.id);
+      const resetStatuses = {};
+      for (const s of stops) {
+        resetStatuses[s.id] = {
+          status: "pending",
+          completedAt: null,
+          note: "",
+          autoCompleted: false,
+          needsConfirmation: false
+        };
+      }
+      trip.stopStatuses = resetStatuses;
+      trip.delayMinutes = 0;
+      trip.delayReason = "";
+      trip.progress = 0;
+      trip.lastUpdated = Date.now();
+
+      const auditEntry = appendAudit(state, {
+        actor: `${driver.name} (${driver.code})`,
+        role: "driver",
+        category: "Route",
+        target: route.name,
+        detail: `Reset all ${stops.length} stop(s) back to pending`
+      });
+      return { route, trip, auditEntry };
+    });
+
+    await delCachePrefix("cw:routes:");
     emitEvent("trip:status", { routeId: result.route.id, trip: result.trip }, [
       "admin",
       `route:${result.route.id}`,
@@ -133,13 +228,18 @@ router.patch(
   asyncHandler(async (req, res) => {
     const enabled = Boolean(req.body?.enabled);
     const { route, trip } = store.mutate((state) => {
-      const ctx = getDriverContext(state, req.user.sub);
+      const ctx = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!ctx.route || !ctx.trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
       ctx.trip.locationSharing = enabled;
       ctx.trip.lastUpdated = Date.now();
       return { route: ctx.route, trip: ctx.trip };
     });
-    emitEvent("trip:status", { routeId: route.id, trip }, ["admin", `route:${route.id}`]);
+    await delCachePrefix("cw:routes:");
+    emitEvent("trip:status", { routeId: route.id, trip }, [
+      "admin",
+      `route:${route.id}`,
+      `ward:${route.ward}`
+    ]);
     res.json({ ok: true, data: trip });
   })
 );
@@ -149,12 +249,16 @@ router.post(
   "/trip/location",
   asyncHandler(async (req, res) => {
     const { lat, lng } = validateLatLng(req.body?.lat, req.body?.lng);
-    const speedKmh = req.body?.speedKmh != null ? Number(req.body.speedKmh) : null;
-    const accuracyM = req.body?.accuracyM != null ? Number(req.body.accuracyM) : null;
+    const speedKmh = req.body?.speedKmh != null && Number.isFinite(Number(req.body.speedKmh))
+      ? Number(req.body.speedKmh)
+      : null;
+    const accuracyM = req.body?.accuracyM != null && Number.isFinite(Number(req.body.accuracyM))
+      ? Number(req.body.accuracyM)
+      : null;
     const now = Date.now();
 
     const { route, trip, triggered } = store.mutate((state) => {
-      const ctx = getDriverContext(state, req.user.sub);
+      const ctx = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!ctx.route || !ctx.trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
       if (!ctx.trip.active) {
         throw new AppError(400, "Trip must be started before sending live GPS pings.", "TRIP_INACTIVE");
@@ -182,6 +286,7 @@ router.post(
       return { route: ctx.route, trip: ctx.trip, triggered: autoStops };
     });
 
+    await delCachePrefix("cw:routes:");
     emitEvent(
       "trip:location",
       { routeId: route.id, lat, lng, lastUpdated: now, progress: trip.progress },
@@ -217,36 +322,51 @@ router.post(
 router.post(
   "/trip/simulate-geofence",
   asyncHandler(async (req, res) => {
-    const state = store.getState();
-    const { route, trip } = getDriverContext(state, req.user.sub);
-    if (!route || !trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
-    const stops = getRouteStops(state.areas, route.id);
-    const nextPending = stops.find(
-      (s) => (trip.stopStatuses?.[s.id]?.status || "pending") === "pending"
-    );
-    if (!nextPending) {
-      throw new AppError(400, "No pending stops remaining on this route.", "NO_PENDING_STOPS");
-    }
+    const result = store.mutate((state) => {
+      const { route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
+      if (!route || !trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
+      if (!state.settings?.geofenceAutoComplete) {
+        throw new AppError(400, "Geofence auto-complete is currently disabled by Admin.", "GEOFENCE_DISABLED");
+      }
+      const stops = getRouteStops(state.areas, route.id);
+      const nextPending = stops.find(
+        (s) => (trip.stopStatuses?.[s.id]?.status || "pending") === "pending"
+      );
+      if (!nextPending) {
+        throw new AppError(400, "No pending stops remaining on this route.", "NO_PENDING_STOPS");
+      }
 
-    const { triggered } = store.mutate((s) => {
-      s.trips[route.id].active = true;
-      s.trips[route.id].lastLat = nextPending.lat;
-      s.trips[route.id].lastLng = nextPending.lng;
-      s.trips[route.id].lastUpdated = Date.now();
+      const now = Date.now();
+      trip.active = true;
+      trip.lastLat = nextPending.lat;
+      trip.lastLng = nextPending.lng;
+      trip.lastUpdated = now;
+      const triggered = evaluateGeofence(state, route.id, nextPending.lat, nextPending.lng, now);
       return {
-        triggered: evaluateGeofence(s, route.id, nextPending.lat, nextPending.lng, Date.now())
+        route,
+        trip,
+        nextPending,
+        triggered,
+        stopState: trip.stopStatuses[nextPending.id]
       };
     });
 
-    for (const hit of triggered) {
-      emitEvent("geofence:triggered", hit, ["admin", `route:${route.id}`, `ward:${hit.ward}`]);
+    await delCachePrefix("cw:routes:");
+    for (const hit of result.triggered) {
+      emitEvent("geofence:triggered", hit, ["admin", `route:${result.route.id}`, `ward:${hit.ward}`]);
+      emitEvent("stop:updated", {
+        routeId: result.route.id,
+        areaId: hit.stopId,
+        stopState: result.trip.stopStatuses[hit.stopId]
+      }, ["admin", `route:${result.route.id}`, `ward:${hit.ward}`]);
       emitEvent("audit:entry", hit.auditEntry, ["admin"]);
     }
 
     res.json({
       ok: true,
       data: {
-        triggered: triggered.map(({ auditEntry: _a, ...rest }) => rest)
+        triggered: result.triggered.map(({ auditEntry: _a, ...rest }) => rest),
+        trip: result.trip
       }
     });
   })
@@ -270,7 +390,7 @@ router.patch(
     const delayReason = optionalString(req.body?.delayReason, 200) || "Traffic congestion";
 
     const result = store.mutate((state) => {
-      const { driver, route, trip } = getDriverContext(state, req.user.sub);
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!route || !trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
       const stop = state.areas.find((a) => a.id === areaId && a.routeId === route.id);
       if (!stop) throw new AppError(404, "Stop not found on your assigned route.", "NOT_FOUND");
@@ -294,9 +414,11 @@ router.patch(
         trip.stopStatuses[stop.id] = {
           ...cur,
           status: "completed",
+          completedAt: cur.completedAt || now,
           note: "Confirmed by driver after geofence trigger",
           needsConfirmation: false
         };
+        trip.lastUpdated = now;
         detail = "Confirmed geofence auto-complete";
       } else if (action === "delay") {
         trip.delayMinutes = delayMinutes;
@@ -318,6 +440,7 @@ router.patch(
           autoCompleted: false,
           needsConfirmation: false
         };
+        trip.lastUpdated = now;
         detail = note || "Driver corrected stop back to pending";
       }
 
@@ -332,9 +455,15 @@ router.patch(
       return { route, stop, stopState: trip.stopStatuses[stop.id], auditEntry, trip };
     });
 
+    await delCachePrefix("cw:routes:");
     emitEvent(
       "stop:updated",
       { routeId: result.route.id, areaId: result.stop.id, stopState: result.stopState },
+      ["admin", `route:${result.route.id}`, `ward:${result.stop.ward}`]
+    );
+    emitEvent(
+      "trip:status",
+      { routeId: result.route.id, trip: result.trip },
       ["admin", `route:${result.route.id}`, `ward:${result.stop.ward}`]
     );
     emitEvent("audit:entry", result.auditEntry, ["admin"]);
@@ -349,7 +478,14 @@ router.patch(
       });
     }
 
-    res.json({ ok: true, data: { stopId: result.stop.id, stopState: result.stopState } });
+    res.json({
+      ok: true,
+      data: {
+        stopId: result.stop.id,
+        stopState: result.stopState,
+        trip: result.trip
+      }
+    });
   })
 );
 
@@ -363,31 +499,53 @@ router.post(
     }
 
     const summary = store.mutate((state) => {
-      const { driver, route, trip } = getDriverContext(state, req.user.sub);
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
       if (!route || !trip) throw new AppError(400, "No route assigned.", "NO_ROUTE");
       if (!state.syncEvents) state.syncEvents = {};
 
+      const validStopIds = new Set(getRouteStops(state.areas, route.id).map((s) => s.id));
       const applied = [];
       const skipped = [];
+      const updatedStopIds = new Set();
 
       for (const evt of events.slice(0, 100)) {
-        const key = String(evt.idempotencyKey || evt.id || "").trim();
+        const key = String(evt?.idempotencyKey || evt?.id || "").trim();
         if (!key) continue;
         if (state.syncEvents[key]) {
           skipped.push(key);
           continue;
         }
 
-        const now = Number(evt.createdAt) || Date.now();
+        const now = Number.isFinite(Number(evt.createdAt)) ? Number(evt.createdAt) : Date.now();
         if (evt.type === "trip_start") {
           trip.active = true;
           trip.startedAt = now;
-          trip.lastUpdated = now;
+          trip.endedAt = null;
+          trip.locationSharing = true;
+          trip.lastUpdated = Math.max(trip.lastUpdated || 0, now);
         } else if (evt.type === "trip_stop") {
           trip.active = false;
           trip.endedAt = now;
-          trip.lastUpdated = now;
-        } else if (evt.type === "stop_status" && evt.areaId && trip.stopStatuses[evt.areaId]) {
+          trip.locationSharing = false;
+          trip.lastUpdated = Math.max(trip.lastUpdated || 0, now);
+        } else if (evt.type === "trip_reset") {
+          const resetStatuses = {};
+          for (const stopId of validStopIds) {
+            resetStatuses[stopId] = {
+              status: "pending",
+              completedAt: null,
+              note: "",
+              autoCompleted: false,
+              needsConfirmation: false
+            };
+            updatedStopIds.add(stopId);
+          }
+          trip.stopStatuses = resetStatuses;
+          trip.delayMinutes = 0;
+          trip.delayReason = "";
+          trip.progress = 0;
+          trip.lastUpdated = Math.max(trip.lastUpdated || 0, now);
+        } else if (evt.type === "stop_status" && evt.areaId && validStopIds.has(evt.areaId)) {
           if (evt.status === "completed") {
             trip.stopStatuses[evt.areaId] = {
               status: "completed",
@@ -396,6 +554,7 @@ router.post(
               autoCompleted: false,
               needsConfirmation: false
             };
+            updatedStopIds.add(evt.areaId);
           } else if (evt.status === "delayed") {
             trip.stopStatuses[evt.areaId] = {
               status: "delayed",
@@ -404,7 +563,14 @@ router.post(
               autoCompleted: false,
               needsConfirmation: false
             };
-            if (evt.delayMinutes) trip.delayMinutes = Number(evt.delayMinutes);
+            if (evt.delayMinutes != null) {
+              const dm = Number(evt.delayMinutes);
+              if (Number.isInteger(dm) && dm >= 1 && dm <= 240) trip.delayMinutes = dm;
+            }
+            if (evt.delayReason) {
+              trip.delayReason = optionalString(evt.delayReason, 200);
+            }
+            updatedStopIds.add(evt.areaId);
           } else if (evt.status === "pending") {
             trip.stopStatuses[evt.areaId] = {
               status: "pending",
@@ -413,11 +579,23 @@ router.post(
               autoCompleted: false,
               needsConfirmation: false
             };
+            updatedStopIds.add(evt.areaId);
           }
-        } else if (evt.type === "location" && evt.lat != null && evt.lng != null) {
-          trip.lastLat = Number(evt.lat);
-          trip.lastLng = Number(evt.lng);
           trip.lastUpdated = Math.max(trip.lastUpdated || 0, now);
+        } else if (evt.type === "location" && evt.lat != null && evt.lng != null) {
+          const nLat = Number(evt.lat);
+          const nLng = Number(evt.lng);
+          if (Number.isFinite(nLat) && nLat >= -90 && nLat <= 90 && Number.isFinite(nLng) && nLng >= -180 && nLng <= 180) {
+            trip.lastLat = nLat;
+            trip.lastLng = nLng;
+            trip.lastUpdated = Math.max(trip.lastUpdated || 0, now);
+          } else {
+            skipped.push(key);
+            continue;
+          }
+        } else {
+          skipped.push(key);
+          continue;
         }
 
         state.syncEvents[key] = {
@@ -428,20 +606,45 @@ router.post(
         applied.push(key);
       }
 
+      let auditEntry = null;
       if (applied.length > 0) {
-        appendAudit(state, {
+        auditEntry = appendAudit(state, {
           actor: `${driver.name} (${driver.code})`,
           role: "driver",
           category: "Sync",
           target: route.name,
-          detail: `Synced ${applied.length} offline queued update(s) (${skipped.length} duplicate skipped)`
+          detail: `Synced ${applied.length} offline queued update(s) (${skipped.length} skipped)`
         });
       }
 
-      return { applied, skipped };
+      return { applied, skipped, route, trip, updatedStopIds: Array.from(updatedStopIds), auditEntry };
     });
 
-    res.json({ ok: true, data: summary });
+    if (summary.applied.length > 0) {
+      await delCachePrefix("cw:routes:");
+      emitEvent("trip:status", { routeId: summary.route.id, trip: summary.trip }, [
+        "admin",
+        `route:${summary.route.id}`,
+        `ward:${summary.route.ward}`
+      ]);
+      for (const stopId of summary.updatedStopIds) {
+        emitEvent("stop:updated", {
+          routeId: summary.route.id,
+          areaId: stopId,
+          stopState: summary.trip.stopStatuses[stopId]
+        }, ["admin", `route:${summary.route.id}`, `ward:${summary.route.ward}`]);
+      }
+      if (summary.auditEntry) emitEvent("audit:entry", summary.auditEntry, ["admin"]);
+    }
+
+    res.json({
+      ok: true,
+      data: {
+        applied: summary.applied,
+        skipped: summary.skipped,
+        trip: summary.trip
+      }
+    });
   })
 );
 
@@ -511,9 +714,10 @@ router.post(
       return { issue, notice, auditEntry };
     });
 
+    await delCachePrefix("cw:routes:");
     emitEvent("vehicle:issue_created", result.issue, ["admin"]);
     if (result.notice) {
-      emitEvent("notice:published", result.notice, [`ward:${result.notice.ward}`]);
+      emitEvent("notice:published", result.notice, ["admin", `ward:${result.notice.ward}`]);
     }
     emitEvent("audit:entry", result.auditEntry, ["admin"]);
 

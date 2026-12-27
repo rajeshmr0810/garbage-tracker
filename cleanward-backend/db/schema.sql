@@ -211,7 +211,7 @@ CREATE TABLE IF NOT EXISTS overflow_reports (
   lat           DOUBLE PRECISION NOT NULL,
   lng           DOUBLE PRECISION NOT NULL,
   photo_url     TEXT,
-  status        VARCHAR(24) NOT NULL CHECK (status IN ('Open', 'Assigned', 'Resolved')),
+  status        VARCHAR(24) NOT NULL CHECK (status IN ('Open', 'Assigned', 'Resolved', 'Rejected')),
   confirmations INTEGER NOT NULL DEFAULT 1,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -287,6 +287,37 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_category ON audit_log(category);
+
+-- 21. Residents / Users (PRD: users)
+CREATE TABLE IF NOT EXISTS users (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  phone          VARCHAR(20) UNIQUE NOT NULL,
+  name           VARCHAR(120),
+  ward           VARCHAR(80),
+  area_id        VARCHAR(32) REFERENCES areas(id) ON DELETE SET NULL,
+  verified       BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 22. Green Reward Points Ledger (PRD: reward points — verified reports only)
+CREATE TABLE IF NOT EXISTS reward_points (
+  id             BIGSERIAL PRIMARY KEY,
+  user_id        UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  source_type    VARCHAR(32) NOT NULL CHECK (source_type IN ('verified_report', 'cleanliness_drive', 'segregation', 'adjustment')),
+  source_id      VARCHAR(64),
+  points         INTEGER NOT NULL,
+  note           TEXT NOT NULL DEFAULT '',
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_reward_points_user ON reward_points(user_id, created_at DESC);
+
+-- 23. Snapshot table used by the live server runtime adapter when DB_CLIENT=postgres
+CREATE TABLE IF NOT EXISTS app_state (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  payload    JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- Helpful Analytics View: Live Complaint SLA Status
 CREATE OR REPLACE VIEW v_complaints_sla AS

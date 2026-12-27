@@ -2,9 +2,10 @@ import { Router } from "express";
 import { store } from "../db/store.js";
 import { defaultWeek } from "../db/seedData.js";
 import { asyncHandler, AppError } from "../utils/errors.js";
-import { todayISO } from "../utils/crypto.js";
+import { hashSecret, todayISO } from "../utils/crypto.js";
 import {
   clampGeofenceRadius,
+  normalizePhone,
   optionalString,
   requireEnum,
   requireString,
@@ -12,6 +13,7 @@ import {
   validateTimeHHMM
 } from "../utils/validate.js";
 import { requireAdmin, requireSeniorOfficer } from "../middleware/auth.js";
+import { delCachePrefix } from "../cache/redisClient.js";
 import { getRouteStops, getTruckCoords, isTripStale } from "../services/etaService.js";
 import {
   computeSlaSummary,
@@ -73,6 +75,8 @@ router.get(
           openOverflowReports: state.overflowReports.filter((o) => o.status === "Open").length
         },
         routes,
+        drivers: state.drivers.map(({ pinHash: _ignored, ...d }) => d),
+        vehicles: state.vehicles,
         mismatches,
         openVehicleIssues,
         backupLogs: state.backupLogs.slice(0, 20),
@@ -240,6 +244,8 @@ router.post(
       return { route, oldV, newV, backupLog, notice, auditEntry };
     });
 
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
     emitEvent("vehicle:backup_assigned", result.backupLog, ["admin", `ward:${result.route.ward}`]);
     emitEvent("notice:published", result.notice, [`ward:${result.notice.ward}`]);
     emitEvent("audit:entry", result.auditEntry, ["admin"]);
@@ -294,7 +300,537 @@ router.post(
     });
 
     emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
     res.status(201).json({ ok: true, data: vehicle });
+  })
+);
+
+router.patch(
+  "/vehicles/:id",
+  asyncHandler(async (req, res) => {
+    const { vehicle, auditEntry } = store.mutate((state) => {
+      const target = state.vehicles.find((v) => v.id === req.params.id);
+      if (!target) throw new AppError(404, "Vehicle not found.", "NOT_FOUND");
+      if (req.body?.reg != null) {
+        const reg = requireString(req.body.reg, "Registration number", { min: 4, max: 32 }).toUpperCase();
+        if (state.vehicles.some((v) => v.id !== target.id && v.reg.toUpperCase() === reg)) {
+          throw new AppError(409, `Vehicle ${reg} already exists.`, "CONFLICT");
+        }
+        target.reg = reg;
+      }
+      if (req.body?.type != null) target.type = requireString(req.body.type, "Vehicle type", { min: 2, max: 80 });
+      if (req.body?.status != null) {
+        target.status = requireEnum(req.body.status, ["standby", "active", "maintenance", "breakdown"], "status");
+      }
+      if (req.body?.fuel != null) {
+        const f = Number(req.body.fuel);
+        if (Number.isFinite(f)) target.fuel = Math.max(0, Math.min(100, Math.round(f)));
+      }
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Vehicle",
+        target: target.reg,
+        detail: `Updated vehicle (${target.type}, ${target.status}, Fuel ${target.fuel}%)`
+      });
+      return { vehicle: target, auditEntry: audit };
+    });
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.json({ ok: true, data: vehicle });
+  })
+);
+
+router.delete(
+  "/vehicles/:id",
+  asyncHandler(async (req, res) => {
+    const { deleted, auditEntry } = store.mutate((state) => {
+      const idx = state.vehicles.findIndex((v) => v.id === req.params.id);
+      if (idx === -1) throw new AppError(404, "Vehicle not found.", "NOT_FOUND");
+      const [removed] = state.vehicles.splice(idx, 1);
+      state.routes.forEach((r) => {
+        if (r.vehicleId === removed.id) r.vehicleId = null;
+      });
+      state.drivers.forEach((d) => {
+        if (d.vehicleId === removed.id) d.vehicleId = null;
+      });
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Vehicle",
+        target: removed.reg,
+        detail: `Removed fleet vehicle ${removed.reg}`
+      });
+      return { deleted: removed, auditEntry: audit };
+    });
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.json({ ok: true, data: deleted });
+  })
+);
+
+// ── Drivers CRUD ──────────────────────────────────────────
+router.get(
+  "/drivers",
+  asyncHandler(async (_req, res) => {
+    const drivers = store.getState().drivers.map(({ pinHash: _ignored, ...d }) => d);
+    res.json({ ok: true, data: drivers });
+  })
+);
+
+router.post(
+  "/drivers",
+  asyncHandler(async (req, res) => {
+    const code = requireString(req.body?.code, "Employee code", { min: 3, max: 24 }).toUpperCase();
+    const name = requireString(req.body?.name, "Driver name", { min: 2, max: 100 });
+    const phone = normalizePhone(req.body?.phone);
+    const pin = requireString(req.body?.pin, "PIN", { min: 4, max: 8 });
+    const vehicleId = optionalString(req.body?.vehicleId, 40) || null;
+    const routeId = optionalString(req.body?.routeId, 40) || null;
+
+    const { driver, auditEntry } = store.mutate((state) => {
+      if (state.drivers.some((d) => d.code.toUpperCase() === code)) {
+        throw new AppError(409, `Driver code ${code} already exists.`, "CONFLICT");
+      }
+      if (vehicleId && !state.vehicles.some((v) => v.id === vehicleId)) {
+        throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
+      }
+      if (routeId && !state.routes.some((r) => r.id === routeId)) {
+        throw new AppError(404, "Selected route not found.", "NOT_FOUND");
+      }
+
+      const id = `d${Date.now()}`;
+      const item = {
+        id,
+        code,
+        pinHash: hashSecret(pin),
+        name,
+        phone,
+        vehicleId,
+        routeId,
+        onTimePct: 100,
+        avgStopMin: 15,
+        tripsThisWeek: 0,
+        rating: 0,
+        active: true
+      };
+      state.drivers.push(item);
+
+      if (routeId) {
+        const route = state.routes.find((r) => r.id === routeId);
+        if (route) {
+          if (route.driverId && route.driverId !== id) {
+            const prevDrv = state.drivers.find((d) => d.id === route.driverId);
+            if (prevDrv) prevDrv.routeId = null;
+          }
+          route.driverId = id;
+        }
+      }
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Driver",
+        target: `${name} (${code})`,
+        detail: `Added driver${routeId ? ` · assigned route ${routeId}` : ""}`
+      });
+      const { pinHash: _ignored, ...safe } = item;
+      return { driver: safe, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.status(201).json({ ok: true, data: driver });
+  })
+);
+
+router.patch(
+  "/drivers/:id",
+  asyncHandler(async (req, res) => {
+    const { driver, auditEntry } = store.mutate((state) => {
+      const target = state.drivers.find((d) => d.id === req.params.id);
+      if (!target) throw new AppError(404, "Driver not found.", "NOT_FOUND");
+
+      if (req.body?.code != null) {
+        const code = requireString(req.body.code, "Employee code", { min: 3, max: 24 }).toUpperCase();
+        if (state.drivers.some((d) => d.id !== target.id && d.code.toUpperCase() === code)) {
+          throw new AppError(409, `Driver code ${code} already exists.`, "CONFLICT");
+        }
+        target.code = code;
+      }
+      if (req.body?.name != null) target.name = requireString(req.body.name, "Driver name", { min: 2, max: 100 });
+      if (req.body?.phone != null) target.phone = normalizePhone(req.body.phone);
+      if (req.body?.pin && String(req.body.pin).trim().length > 0) {
+        const pin = requireString(req.body.pin, "PIN", { min: 4, max: 8 });
+        target.pinHash = hashSecret(pin);
+      }
+      if (req.body?.vehicleId !== undefined) {
+        const vId = optionalString(req.body.vehicleId, 40) || null;
+        if (vId && !state.vehicles.some((v) => v.id === vId)) {
+          throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
+        }
+        target.vehicleId = vId;
+      }
+      if (req.body?.routeId !== undefined) {
+        const rId = optionalString(req.body.routeId, 40) || null;
+        if (rId && !state.routes.some((r) => r.id === rId)) {
+          throw new AppError(404, "Selected route not found.", "NOT_FOUND");
+        }
+        if (target.routeId && target.routeId !== rId) {
+          const oldRoute = state.routes.find((r) => r.id === target.routeId);
+          if (oldRoute && oldRoute.driverId === target.id) oldRoute.driverId = null;
+        }
+        target.routeId = rId;
+        if (rId) {
+          const nextRoute = state.routes.find((r) => r.id === rId);
+          if (nextRoute) {
+            if (nextRoute.driverId && nextRoute.driverId !== target.id) {
+              const prevDrv = state.drivers.find((d) => d.id === nextRoute.driverId);
+              if (prevDrv) prevDrv.routeId = null;
+            }
+            nextRoute.driverId = target.id;
+          }
+        }
+      }
+      if (req.body?.active != null) target.active = Boolean(req.body.active);
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Driver",
+        target: `${target.name} (${target.code})`,
+        detail: "Updated driver profile / assignment"
+      });
+      const { pinHash: _ignored, ...safe } = target;
+      return { driver: safe, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.json({ ok: true, data: driver });
+  })
+);
+
+router.delete(
+  "/drivers/:id",
+  asyncHandler(async (req, res) => {
+    const { deleted, auditEntry } = store.mutate((state) => {
+      const idx = state.drivers.findIndex((d) => d.id === req.params.id);
+      if (idx === -1) throw new AppError(404, "Driver not found.", "NOT_FOUND");
+      const [removed] = state.drivers.splice(idx, 1);
+      state.routes.forEach((r) => {
+        if (r.driverId === removed.id) r.driverId = null;
+      });
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Driver",
+        target: `${removed.name} (${removed.code})`,
+        detail: "Removed driver account"
+      });
+      const { pinHash: _ignored, ...safe } = removed;
+      return { deleted: safe, auditEntry: audit };
+    });
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.json({ ok: true, data: deleted });
+  })
+);
+
+// ── Routes CRUD ───────────────────────────────────────────
+router.get(
+  "/routes",
+  asyncHandler(async (_req, res) => {
+    res.json({ ok: true, data: store.getState().routes });
+  })
+);
+
+router.post(
+  "/routes",
+  asyncHandler(async (req, res) => {
+    const name = requireString(req.body?.name, "Route name", { min: 2, max: 140 });
+    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 80 });
+    const startScheduled = validateTimeHHMM(req.body?.startScheduled || "07:00");
+    const vehicleId = optionalString(req.body?.vehicleId, 40) || null;
+    const driverId = optionalString(req.body?.driverId, 40) || null;
+
+    const { route, trip, auditEntry } = store.mutate((state) => {
+      if (vehicleId && !state.vehicles.some((v) => v.id === vehicleId)) {
+        throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
+      }
+      if (driverId && !state.drivers.some((d) => d.id === driverId)) {
+        throw new AppError(404, "Selected driver not found.", "NOT_FOUND");
+      }
+
+      const id = `r${Date.now()}`;
+      const newRoute = { id, name, ward, vehicleId, driverId, startScheduled };
+      state.routes.push(newRoute);
+
+      const newTrip = {
+        active: false,
+        startedAt: null,
+        endedAt: null,
+        lastUpdated: null,
+        progress: 0,
+        delayMinutes: 0,
+        delayReason: "",
+        avgMinPerStop: 15,
+        locationSharing: true,
+        lastLat: null,
+        lastLng: null,
+        stopStatuses: {}
+      };
+      state.trips[id] = newTrip;
+
+      if (vehicleId) {
+        const veh = state.vehicles.find((v) => v.id === vehicleId);
+        if (veh) {
+          if (veh.assignedRouteId && veh.assignedRouteId !== id) {
+            const oldR = state.routes.find((r) => r.id === veh.assignedRouteId);
+            if (oldR) oldR.vehicleId = null;
+          }
+          veh.assignedRouteId = id;
+        }
+      }
+      if (driverId) {
+        const drv = state.drivers.find((d) => d.id === driverId);
+        if (drv) {
+          if (drv.routeId && drv.routeId !== id) {
+            const oldR = state.routes.find((r) => r.id === drv.routeId);
+            if (oldR) oldR.driverId = null;
+          }
+          drv.routeId = id;
+          if (vehicleId) drv.vehicleId = vehicleId;
+        }
+      }
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Route",
+        target: name,
+        detail: `Created route in ${ward} (starts ${startScheduled})`
+      });
+      return { route: newRoute, trip: newTrip, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.status(201).json({ ok: true, data: { ...route, trip } });
+  })
+);
+
+router.patch(
+  "/routes/:id",
+  asyncHandler(async (req, res) => {
+    const { route, auditEntry } = store.mutate((state) => {
+      const target = state.routes.find((r) => r.id === req.params.id);
+      if (!target) throw new AppError(404, "Route not found.", "NOT_FOUND");
+
+      if (req.body?.name != null) target.name = requireString(req.body.name, "Route name", { min: 2, max: 140 });
+      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 80 });
+      if (req.body?.startScheduled != null) target.startScheduled = validateTimeHHMM(req.body.startScheduled);
+
+      if (req.body?.vehicleId !== undefined) {
+        const vId = optionalString(req.body.vehicleId, 40) || null;
+        if (vId && !state.vehicles.some((v) => v.id === vId)) {
+          throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
+        }
+        if (target.vehicleId && target.vehicleId !== vId) {
+          const oldV = state.vehicles.find((v) => v.id === target.vehicleId);
+          if (oldV && oldV.assignedRouteId === target.id) oldV.assignedRouteId = null;
+        }
+        target.vehicleId = vId;
+        if (vId) {
+          const newV = state.vehicles.find((v) => v.id === vId);
+          if (newV) {
+            if (newV.assignedRouteId && newV.assignedRouteId !== target.id) {
+              const otherR = state.routes.find((r) => r.id === newV.assignedRouteId);
+              if (otherR) otherR.vehicleId = null;
+            }
+            newV.assignedRouteId = target.id;
+          }
+        }
+      }
+
+      if (req.body?.driverId !== undefined) {
+        const dId = optionalString(req.body.driverId, 40) || null;
+        if (dId && !state.drivers.some((d) => d.id === dId)) {
+          throw new AppError(404, "Selected driver not found.", "NOT_FOUND");
+        }
+        if (target.driverId && target.driverId !== dId) {
+          const oldD = state.drivers.find((d) => d.id === target.driverId);
+          if (oldD && oldD.routeId === target.id) oldD.routeId = null;
+        }
+        target.driverId = dId;
+        if (dId) {
+          const newD = state.drivers.find((d) => d.id === dId);
+          if (newD) {
+            if (newD.routeId && newD.routeId !== target.id) {
+              const otherR = state.routes.find((r) => r.id === newD.routeId);
+              if (otherR) otherR.driverId = null;
+            }
+            newD.routeId = target.id;
+            if (target.vehicleId) newD.vehicleId = target.vehicleId;
+          }
+        }
+      }
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Route",
+        target: target.name,
+        detail: `Updated route (${target.ward}, starts ${target.startScheduled})`
+      });
+      return { route: target, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    res.json({ ok: true, data: route });
+  })
+);
+
+router.patch(
+  "/routes/:routeId/reorder-stops",
+  asyncHandler(async (req, res) => {
+    const orderedIds = Array.isArray(req.body?.areaIds) ? req.body.areaIds.map(String) : null;
+    if (!orderedIds || orderedIds.length === 0) {
+      throw new AppError(400, "areaIds array is required.", "VALIDATION_ERROR");
+    }
+
+    const { stops, auditEntry, route } = store.mutate((state) => {
+      const targetRoute = state.routes.find((r) => r.id === req.params.routeId);
+      if (!targetRoute) throw new AppError(404, "Route not found.", "NOT_FOUND");
+
+      const routeAreas = state.areas.filter((a) => a.routeId === targetRoute.id);
+      const areaMap = new Map(routeAreas.map((a) => [a.id, a]));
+      const seen = new Set();
+      let order = 1;
+
+      for (const id of orderedIds) {
+        const a = areaMap.get(id);
+        if (a && !seen.has(id)) {
+          a.order = order++;
+          seen.add(id);
+        }
+      }
+      // Append any remaining stops not explicitly listed so nothing is dropped
+      for (const a of routeAreas.sort((x, y) => x.order - y.order)) {
+        if (!seen.has(a.id)) {
+          a.order = order++;
+        }
+      }
+
+      const sorted = getRouteStops(state.areas, targetRoute.id);
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Route",
+        target: targetRoute.name,
+        detail: `Reordered ${sorted.length} stop(s)`
+      });
+      return { stops: sorted, auditEntry: audit, route: targetRoute };
+    });
+
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    res.json({ ok: true, data: { routeId: route.id, stops } });
+  })
+);
+
+router.delete(
+  "/routes/:id",
+  asyncHandler(async (req, res) => {
+    const { deleted, auditEntry } = store.mutate((state) => {
+      const idx = state.routes.findIndex((r) => r.id === req.params.id);
+      if (idx === -1) throw new AppError(404, "Route not found.", "NOT_FOUND");
+      const [removed] = state.routes.splice(idx, 1);
+      delete state.trips[removed.id];
+      state.vehicles.forEach((v) => {
+        if (v.assignedRouteId === removed.id) v.assignedRouteId = null;
+      });
+      state.drivers.forEach((d) => {
+        if (d.routeId === removed.id) d.routeId = null;
+      });
+      const removedAreaIds = new Set(
+        state.areas.filter((a) => a.routeId === removed.id).map((a) => a.id)
+      );
+      state.areas = state.areas.filter((a) => a.routeId !== removed.id);
+      for (const aId of removedAreaIds) delete state.weeklySchedule[aId];
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Route",
+        target: removed.name,
+        detail: `Deleted route and ${removedAreaIds.size} linked stop(s)`
+      });
+      return { deleted: removed, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
+    res.json({ ok: true, data: deleted });
+  })
+);
+
+// ── Admin Accounts (Senior Officer Only) ──────────────────
+router.get(
+  "/admins",
+  ...requireSeniorOfficer,
+  asyncHandler(async (_req, res) => {
+    const admins = store.getState().adminAccounts.map(({ passwordHash: _ignored, ...a }) => a);
+    res.json({ ok: true, data: admins });
+  })
+);
+
+router.post(
+  "/admins",
+  ...requireSeniorOfficer,
+  asyncHandler(async (req, res) => {
+    const email = requireString(req.body?.email, "Email", { min: 5, max: 160 }).toLowerCase();
+    const name = requireString(req.body?.name, "Name", { min: 2, max: 120 });
+    const password = requireString(req.body?.password, "Password", { min: 6, max: 120 });
+    const phone = req.body?.phone ? normalizePhone(req.body.phone) : null;
+    const role = requireEnum(req.body?.role || "ward_admin", ["ward_admin", "senior_officer"], "role");
+    const wardScope = requireString(req.body?.wardScope || "All Wards", "Ward scope", { min: 2, max: 80 });
+
+    const { admin, auditEntry } = store.mutate((state) => {
+      if (state.adminAccounts.some((a) => a.email.toLowerCase() === email)) {
+        throw new AppError(409, `Admin account ${email} already exists.`, "CONFLICT");
+      }
+      if (phone && state.adminAccounts.some((a) => a.phone === phone)) {
+        throw new AppError(409, `An admin account with that phone number already exists.`, "CONFLICT");
+      }
+      const item = {
+        id: `adm${Date.now()}`,
+        email,
+        phone,
+        passwordHash: hashSecret(password),
+        name,
+        role,
+        roleLabel: role === "senior_officer" ? `Senior Officer · ${wardScope}` : `Ward Admin · ${wardScope}`,
+        wardScope,
+        active: true
+      };
+      state.adminAccounts.push(item);
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Auth",
+        target: email,
+        detail: `Created ${role} account for ${name} (${wardScope})`
+      });
+      const { passwordHash: _ignored, ...safe } = item;
+      return { admin: safe, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    res.status(201).json({ ok: true, data: admin });
   })
 );
 
@@ -385,6 +921,7 @@ router.post(
       state.areas.push(newArea);
       state.weeklySchedule[id] = defaultWeek(scheduledTime);
       if (state.trips[routeId]) {
+        if (!state.trips[routeId].stopStatuses) state.trips[routeId].stopStatuses = {};
         state.trips[routeId].stopStatuses[id] = {
           status: "pending",
           completedAt: null,
@@ -404,6 +941,8 @@ router.post(
       return { area: newArea, auditEntry: audit };
     });
 
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.status(201).json({ ok: true, data: area });
   })
@@ -421,6 +960,37 @@ router.patch(
       const target = state.areas.find((a) => a.id === req.params.areaId);
       if (!target) throw new AppError(404, "Area not found.", "NOT_FOUND");
 
+      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 80 });
+      if (req.body?.name != null) target.name = requireString(req.body.name, "Locality name", { min: 2, max: 140 });
+      if (req.body?.street != null) target.street = requireString(req.body.street, "Street", { min: 2, max: 180 });
+      if (req.body?.households != null) {
+        const hh = Number(req.body.households);
+        if (Number.isFinite(hh) && hh >= 0) target.households = Math.round(hh);
+      }
+      if (req.body?.lat != null && req.body?.lng != null) {
+        const coords = validateLatLng(req.body.lat, req.body.lng);
+        target.lat = coords.lat;
+        target.lng = coords.lng;
+      }
+      if (req.body?.routeId != null && req.body.routeId !== target.routeId) {
+        const nextRoute = state.routes.find((r) => r.id === req.body.routeId);
+        if (!nextRoute) throw new AppError(404, "Target route not found.", "NOT_FOUND");
+        const oldTrip = state.trips[target.routeId];
+        if (oldTrip?.stopStatuses) delete oldTrip.stopStatuses[target.id];
+        target.routeId = nextRoute.id;
+        target.order = getRouteStops(state.areas, nextRoute.id).length + 1;
+        if (state.trips[nextRoute.id]) {
+          if (!state.trips[nextRoute.id].stopStatuses) state.trips[nextRoute.id].stopStatuses = {};
+          state.trips[nextRoute.id].stopStatuses[target.id] = {
+            status: "pending",
+            completedAt: null,
+            note: "",
+            autoCompleted: false,
+            needsConfirmation: false
+          };
+        }
+      }
+
       if (scheduledTime !== undefined) {
         target.scheduledTime = scheduledTime;
         state.weeklySchedule[target.id] = (
@@ -436,13 +1006,41 @@ router.patch(
         role: req.user.role,
         category: "Schedule",
         target: `${target.ward} · ${target.name}`,
-        detail: `Updated time to ${target.scheduledTime} and geofence radius to ${target.geofenceRadius}m`
+        detail: `Updated area (${target.scheduledTime}, ${target.geofenceRadius}m geofence)`
       });
       return { area: target, auditEntry: audit };
     });
 
     emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
     res.json({ ok: true, data: area });
+  })
+);
+
+router.delete(
+  "/areas/:areaId",
+  asyncHandler(async (req, res) => {
+    const { deleted, auditEntry } = store.mutate((state) => {
+      const idx = state.areas.findIndex((a) => a.id === req.params.areaId);
+      if (idx === -1) throw new AppError(404, "Area not found.", "NOT_FOUND");
+      const [removed] = state.areas.splice(idx, 1);
+      delete state.weeklySchedule[removed.id];
+      const trip = state.trips[removed.routeId];
+      if (trip?.stopStatuses) delete trip.stopStatuses[removed.id];
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Schedule",
+        target: `${removed.ward} · ${removed.name}`,
+        detail: `Deleted collection area ${removed.name}`
+      });
+      return { deleted: removed, auditEntry: audit };
+    });
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    await delCachePrefix("cw:routes:");
+    await delCachePrefix("cw:areas:");
+    res.json({ ok: true, data: deleted });
   })
 );
 
@@ -538,6 +1136,7 @@ router.patch(
       return { notice: target, auditEntry: audit };
     });
 
+    emitEvent("notice:updated", notice, ["admin", `ward:${notice.ward}`]);
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.json({ ok: true, data: notice });
   })
@@ -563,6 +1162,7 @@ router.delete(
       return { deleted: removed, auditEntry: audit };
     });
 
+    emitEvent("notice:deleted", { id: deleted.id, ward: deleted.ward }, ["admin", `ward:${deleted.ward}`]);
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.json({ ok: true, data: deleted });
   })

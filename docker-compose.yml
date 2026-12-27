@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cleanward-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cleanward}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cleanward}
+      POSTGRES_DB: ${POSTGRES_DB:-cleanward}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - cleanward_pgdata:/var/lib/postgresql/data
+      - ./cleanward-backend/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./cleanward-backend/db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cleanward} -d ${POSTGRES_DB:-cleanward}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: cleanward-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - cleanward_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  cleanward_pgdata:
+  cleanward_redisdata:

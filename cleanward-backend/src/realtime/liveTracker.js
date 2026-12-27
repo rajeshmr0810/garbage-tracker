@@ -3,6 +3,7 @@ import { store } from "../db/store.js";
 import { getRouteStops, isTripStale } from "../services/etaService.js";
 import { evaluateGeofence } from "../services/geofenceService.js";
 import { dispatchPushAlert } from "../services/pushService.js";
+import { delCachePrefix } from "../cache/redisClient.js";
 import { emitEvent, getIO } from "./socket.js";
 
 let tickTimer = null;
@@ -16,8 +17,8 @@ const liveMetrics = {
 const warnedStaleRoutes = new Set();
 
 /**
- * Computes one live step toward the next pending stop when LIVE_SIMULATION is enabled
- * (default true in development so live tracking moves smoothly every 30s even without a mobile GPS device).
+ * Computes one live step toward the next pending stop only when LIVE_SIMULATION=true.
+ * Disabled by default so trucks move solely from real driver GPS pings.
  */
 function interpolateTowardNextStop(trip, stops) {
   const nextPending = stops.find(
@@ -39,7 +40,7 @@ export async function runLiveTick() {
   liveMetrics.lastTickAt = now;
   liveMetrics.tickCount += 1;
 
-  const simulateMovement = process.env.LIVE_SIMULATION !== "false";
+  const simulateMovement = process.env.LIVE_SIMULATION === "true";
   const staleRoutes = [];
   const locationEvents = [];
   const geofenceHits = [];
@@ -110,6 +111,9 @@ export async function runLiveTick() {
   liveMetrics.lastStaleAlerts = staleRoutes;
 
   // Broadcast live locations to residents, drivers, and admins
+  if (locationEvents.length || geofenceHits.length) {
+    await delCachePrefix("cw:routes:");
+  }
   for (const evt of locationEvents) {
     emitEvent(
       "trip:location",
@@ -186,7 +190,7 @@ export function getLiveStatus() {
 
   return {
     running: Boolean(tickTimer),
-    simulationEnabled: process.env.LIVE_SIMULATION !== "false",
+    simulationEnabled: process.env.LIVE_SIMULATION === "true",
     intervalSec: env.pingIntervalSec,
     staleThresholdSec: env.staleThresholdSec,
     connectedClients: io ? io.engine.clientsCount : 0,

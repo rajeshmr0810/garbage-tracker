@@ -21,8 +21,16 @@ export default function DriverView({
   onRefreshDriverRoute,
   addToast
 }) {
-  const [loginCode, setLoginCode] = useState("DRV-104");
-  const [loginPin, setLoginPin] = useState("1234");
+  const [loginCode, setLoginCode] = useState("");
+  const [loginPin, setLoginPin] = useState("");
+  const [authMode, setAuthMode] = useState("login"); // "login" | "forgot" | "verify_otp" | "reset"
+  const [resetIdentifier, setResetIdentifier] = useState("");
+  const [resetCode, setResetCode] = useState("");
+  const [resetToken, setResetToken] = useState("");
+  const [devResetOtp, setDevResetOtp] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [confirmNewPin, setConfirmNewPin] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
   const [delayTarget, setDelayTarget] = useState(null);
   const [delayReason, setDelayReason] = useState("Traffic congestion");
   const [delayMinutes, setDelayMinutes] = useState(15);
@@ -49,7 +57,7 @@ export default function DriverView({
           if (onRefreshDriverRoute) await onRefreshDriverRoute();
           addToast(`Welcome, ${drv.name}!`, "success");
         } catch (err) {
-          addToast(err.message || "Invalid code or PIN. Try DRV-104 / 1234.", "danger");
+          addToast(err.message || "Invalid employee code or PIN.", "danger");
         }
         return;
       }
@@ -57,7 +65,7 @@ export default function DriverView({
         (d) => d.code.toUpperCase() === code.trim().toUpperCase() && d.pin === pin.trim()
       );
       if (!found) {
-        addToast("Invalid code or PIN. Try DRV-104 / 1234.", "danger");
+        addToast("Invalid employee code or PIN.", "danger");
         return;
       }
       setState((p) => ({ ...p, session: { ...p.session, driverId: found.id } }));
@@ -69,51 +77,282 @@ export default function DriverView({
       performLogin(loginCode, loginPin);
     };
 
+    const handleRequestPinReset = async (e) => {
+      e.preventDefault();
+      const id = resetIdentifier.trim();
+      if (id.length < 3) {
+        addToast("Enter your employee code or 10-digit phone number.", "warning");
+        return;
+      }
+      setResetBusy(true);
+      try {
+        const res = await authApi.driverForgotPin(id);
+        setResetCode("");
+        setResetToken("");
+        setDevResetOtp(res.data?.devOtp || "");
+        addToast(res.message || "OTP sent if account exists.", "success");
+        setAuthMode("verify_otp");
+      } catch (err) {
+        addToast(err.message || "Could not send OTP.", "danger");
+      } finally {
+        setResetBusy(false);
+      }
+    };
+
+    const handleVerifyResetOtp = async (e) => {
+      e.preventDefault();
+      if (resetCode.trim().length < 4) {
+        addToast("Enter the 6-digit OTP code.", "warning");
+        return;
+      }
+      setResetBusy(true);
+      try {
+        const res = await authApi.driverVerifyResetOtp(resetIdentifier.trim(), resetCode.trim());
+        setResetToken(res.data?.resetToken || "");
+        addToast("OTP verified! Now set your new PIN.", "success");
+        setAuthMode("reset");
+      } catch (err) {
+        addToast(err.message || "Invalid or expired OTP.", "danger");
+      } finally {
+        setResetBusy(false);
+      }
+    };
+
+    const handleConfirmPinReset = async (e) => {
+      e.preventDefault();
+      if (!resetToken) {
+        addToast("Please verify your OTP first.", "warning");
+        setAuthMode("verify_otp");
+        return;
+      }
+      if (newPin.trim().length < 4 || newPin.trim().length > 8) {
+        addToast("New PIN must be 4 to 8 characters.", "warning");
+        return;
+      }
+      if (newPin !== confirmNewPin) {
+        addToast("PINs do not match.", "warning");
+        return;
+      }
+      setResetBusy(true);
+      try {
+        const res = await authApi.driverResetPin({
+          resetToken,
+          newPin: newPin.trim()
+        });
+        addToast(res.message || "PIN updated! Sign in now.", "success");
+        setResetCode("");
+        setResetToken("");
+        setNewPin("");
+        setConfirmNewPin("");
+        setLoginPin("");
+        setAuthMode("login");
+      } catch (err) {
+        addToast(err.message || "Reset session expired. Please verify OTP again.", "danger");
+        if (err.status === 401) setAuthMode("forgot");
+      } finally {
+        setResetBusy(false);
+      }
+    };
+
     return (
       <div className="auth-card">
         <div className="row" style={{ marginBottom: 14 }}>
           <div className="brand-mark"><TruckIcon size={20} /></div>
           <div>
-            <h2 style={{ margin: 0, fontSize: 20 }}>Driver Portal Sign In</h2>
-            <div className="help">Protected login for assigned municipal drivers</div>
+            <h2 style={{ margin: 0, fontSize: 20 }}>
+              {authMode === "login"
+                ? "Driver Portal Sign In"
+                : authMode === "forgot"
+                ? "Forgot Driver PIN"
+                : authMode === "verify_otp"
+                ? "Verify OTP"
+                : "Set New PIN"}
+            </h2>
+            <div className="help">
+              {authMode === "login"
+                ? "Protected login for assigned municipal drivers"
+                : authMode === "forgot"
+                ? "Step 1 of 3 · Enter your employee code or registered phone number"
+                : authMode === "verify_otp"
+                ? "Step 2 of 3 · Enter the 6-digit OTP to verify your identity"
+                : "Step 3 of 3 · OTP verified — choose your new PIN"}
+            </div>
           </div>
         </div>
-        <form className="stack-sm" onSubmit={handleLogin}>
-          <div className="field">
-            <label>Employee Code</label>
-            <input className="input" value={loginCode} onChange={(e) => setLoginCode(e.target.value)} required />
-          </div>
-          <div className="field">
-            <label>4-digit PIN</label>
-            <input type="password" className="input tabular" value={loginPin} onChange={(e) => setLoginPin(e.target.value)} required />
-          </div>
-          <button type="submit" className="btn btn-primary btn-lg btn-block">Sign In to Route</button>
-        </form>
-        <div className="divider" />
-        <div className="stack-sm">
-          {state.drivers.filter((d) => d.routeId).map((d) => (
-            <button
-              key={d.id}
-              className="btn btn-secondary btn-sm"
-              onClick={() => performLogin(d.code, d.pin || "1234")}
-            >
-              {d.name} ({d.code}) · {state.vehicles.find((v) => v.id === d.vehicleId)?.reg || ""}
+
+        {authMode === "login" && (
+          <form className="stack-sm" onSubmit={handleLogin}>
+            <div className="field">
+              <label>Employee Code</label>
+              <input className="input" placeholder="e.g. DRV-201" value={loginCode} onChange={(e) => setLoginCode(e.target.value)} required />
+            </div>
+            <div className="field">
+              <label>4-digit PIN</label>
+              <input type="password" className="input tabular" placeholder="Enter your PIN" value={loginPin} onChange={(e) => setLoginPin(e.target.value)} required />
+            </div>
+            <div style={{ textAlign: "right", marginTop: -4 }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setResetIdentifier(loginCode);
+                  setAuthMode("forgot");
+                }}
+              >
+                Forgot PIN?
+              </button>
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg btn-block">Sign In to Route</button>
+          </form>
+        )}
+
+        {authMode === "forgot" && (
+          <form className="stack-sm" onSubmit={handleRequestPinReset}>
+            <div className="field">
+              <label>Employee Code or Phone Number</label>
+              <input
+                type="text"
+                className="input"
+                placeholder="DRV-201 or 9876543210"
+                value={resetIdentifier}
+                onChange={(e) => setResetIdentifier(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg btn-block" disabled={resetBusy}>
+              {resetBusy ? "Sending OTP…" : "Send OTP"}
             </button>
-          ))}
-        </div>
+            <button type="button" className="btn btn-ghost btn-sm btn-block" onClick={() => setAuthMode("login")}>
+              Back to Sign In
+            </button>
+          </form>
+        )}
+
+        {authMode === "verify_otp" && (
+          <form className="stack-sm" onSubmit={handleVerifyResetOtp}>
+            {devResetOtp ? (
+              <div className="notice success" style={{ padding: "10px 12px" }}>
+                <div style={{ flex: 1 }}>
+                  <p style={{ margin: 0 }}>
+                    <strong>Dev Mode OTP:</strong>{" "}
+                    <code className="tabular" style={{ fontSize: 16, fontWeight: 800 }}>{devResetOtp}</code>
+                  </p>
+                  <p className="help" style={{ margin: "4px 0 0" }}>
+                    No SMS provider is configured yet, so OTP is displayed here in dev mode.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setResetCode(devResetOtp)}
+                >
+                  Auto-fill
+                </button>
+              </div>
+            ) : (
+              <div className="notice success" style={{ padding: "8px 12px" }}>
+                <p>If <strong>{resetIdentifier}</strong> matches an active driver account, a 6-digit OTP was generated.</p>
+              </div>
+            )}
+            <div className="field">
+              <label>6-Digit OTP</label>
+              <input
+                type="text"
+                maxLength={6}
+                className="input tabular"
+                placeholder="Enter 6-digit OTP"
+                value={resetCode}
+                onChange={(e) => setResetCode(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg btn-block" disabled={resetBusy}>
+              {resetBusy ? "Verifying…" : "Verify OTP"}
+            </button>
+            <div className="between">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAuthMode("forgot")}>
+                Resend OTP
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAuthMode("login")}>
+                Back to Sign In
+              </button>
+            </div>
+          </form>
+        )}
+
+        {authMode === "reset" && (
+          <form className="stack-sm" onSubmit={handleConfirmPinReset}>
+            <div className="notice success" style={{ padding: "8px 12px" }}>
+              <p><strong>OTP Verified!</strong> Enter your new PIN below.</p>
+            </div>
+            <div className="field">
+              <label>New PIN (4–8 chars)</label>
+              <input
+                type="password"
+                minLength={4}
+                maxLength={8}
+                className="input tabular"
+                placeholder="Enter new PIN"
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label>Confirm New PIN</label>
+              <input
+                type="password"
+                minLength={4}
+                maxLength={8}
+                className="input tabular"
+                placeholder="Re-enter new PIN"
+                value={confirmNewPin}
+                onChange={(e) => setConfirmNewPin(e.target.value)}
+                required
+              />
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg btn-block" disabled={resetBusy}>
+              {resetBusy ? "Updating…" : "Save New PIN"}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm btn-block" onClick={() => setAuthMode("login")}>
+              Cancel
+            </button>
+          </form>
+        )}
+
         <p className="help" style={{ marginTop: 14, textAlign: "center" }}>
-          Privacy: Location is shared only during an active trip.
+          Driver accounts are created and assigned in the Admin portal. Privacy: Location is shared only during an active trip.
         </p>
       </div>
     );
   }
 
   const driver = state.drivers.find((d) => d.id === state.session.driverId) || state.drivers[0];
-  const route = state.routes.find((r) => r.driverId === driver.id) || state.routes[0];
-  const vehicle = route
-    ? state.vehicles.find((v) => v.id === route.vehicleId)
-    : state.vehicles.find((v) => v.id === driver.vehicleId);
-  const trip = state.trips[route.id];
+  const route = driver ? (state.routes.find((r) => r.driverId === driver.id) || state.routes.find((r) => r.id === driver.routeId) || null) : null;
+
+  if (!driver || !route) {
+    return (
+      <div className="card" style={{ maxWidth: 560, margin: "28px auto", textAlign: "center", padding: 28 }}>
+        <div className="empty">
+          <TruckIcon size={28} />
+          <h4>No route assigned yet</h4>
+          <p>Ask your Ward Admin to assign a route and vehicle to your driver account ({driver?.code || "driver"}).</p>
+        </div>
+        <button
+          className="btn btn-secondary btn-sm"
+          onClick={() => {
+            clearToken("driver");
+            setState((p) => ({ ...p, session: { ...p.session, driverId: null } }));
+          }}
+        >
+          <LogoutIcon /> Sign Out
+        </button>
+      </div>
+    );
+  }
+
+  const vehicle = state.vehicles.find((v) => v.id === route.vehicleId) || state.vehicles.find((v) => v.id === driver.vehicleId) || null;
+  const trip = state.trips[route.id] || { active: false, stopStatuses: {}, progress: 0, delayMinutes: 0, locationSharing: false };
   const stops = getRouteStops(state.areas, route.id);
   const doneCount = stops.filter((s) => trip?.stopStatuses?.[s.id]?.status === "completed").length;
   const delayedCount = stops.filter((s) => trip?.stopStatuses?.[s.id]?.status === "delayed").length;
@@ -122,28 +361,21 @@ export default function DriverView({
   const tabs = [
     { id: "route", label: "Route & Trip", icon: <TruckIcon /> },
     { id: "offline", label: "Sync Queue", icon: <WifiOffIcon />, count: state.offlineQueue.length },
-    { id: "health", label: "Vehicle Health", icon: <WrenchIcon />, phase: "P2" }
+    { id: "health", label: "Vehicle Health", icon: <WrenchIcon /> }
   ];
+
+  const handleDriverError = (err, fallbackMsg) => {
+    if (err?.status === 401) {
+      clearToken("driver");
+      setState((p) => ({ ...p, session: { ...p.session, driverId: null } }));
+      addToast(err.message || "Session expired. Please sign in again.", "warning");
+      return;
+    }
+    addToast(err?.message || fallbackMsg, "danger");
+  };
 
   const toggleTrip = async () => {
     const starting = !trip.active;
-    enqueueOrRun(
-      starting ? `Start trip ${route.id}` : `Stop trip ${route.id}`,
-      (prev) => ({
-        ...prev,
-        trips: {
-          ...prev.trips,
-          [route.id]: {
-            ...prev.trips[route.id],
-            active: starting,
-            startedAt: starting ? Date.now() : prev.trips[route.id].startedAt,
-            lastUpdated: Date.now(),
-            locationSharing: starting ? true : prev.trips[route.id].locationSharing
-          }
-        }
-      }),
-      { type: starting ? "trip_start" : "trip_stop" }
-    );
     if (!offline && backendConnected && getToken("driver")) {
       try {
         const res = starting ? await driverApi.startTrip() : await driverApi.stopTrip();
@@ -153,15 +385,63 @@ export default function DriverView({
             trips: { ...prev.trips, [route.id]: res.data }
           }));
         }
+        addToast(starting ? "Trip started! Sharing location every 30s." : "Trip stopped.");
       } catch (err) {
-        addToast(err.message || "Could not update trip status.", "danger");
-        return;
+        handleDriverError(err, "Could not update trip status.");
       }
+      return;
     }
+    enqueueOrRun(
+      starting ? `Start trip ${route.id}` : `Stop trip ${route.id}`,
+      (prev) => ({
+        ...prev,
+        trips: {
+          ...prev.trips,
+          [route.id]: {
+            ...(prev.trips[route.id] || { stopStatuses: {} }),
+            active: starting,
+            startedAt: starting ? Date.now() : prev.trips[route.id]?.startedAt || null,
+            lastUpdated: Date.now(),
+            locationSharing: starting ? true : Boolean(prev.trips[route.id]?.locationSharing)
+          }
+        }
+      }),
+      { type: starting ? "trip_start" : "trip_stop" }
+    );
     if (!offline) addToast(starting ? "Trip started! Sharing location every 30s." : "Trip stopped.");
   };
 
   const markDone = async (stop) => {
+    if (!offline && backendConnected && getToken("driver")) {
+      try {
+        const res = await driverApi.updateStop(stop.id, { action: "complete" });
+        setState((prev) => ({
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: res.data?.trip || {
+              ...(prev.trips[route.id] || {}),
+              lastUpdated: Date.now(),
+              stopStatuses: {
+                ...(prev.trips[route.id]?.stopStatuses || {}),
+                [stop.id]: res.data?.stopState || {
+                  status: "completed",
+                  completedAt: Date.now(),
+                  note: "",
+                  autoCompleted: false,
+                  needsConfirmation: false
+                }
+              }
+            }
+          }
+        }));
+        addToast(`${stop.name} marked completed!`, "success");
+      } catch (err) {
+        handleDriverError(err, "Failed to save stop status.");
+        if (err?.status !== 401 && onRefreshDriverRoute) onRefreshDriverRoute();
+      }
+      return;
+    }
     enqueueOrRun(
       `Mark done: ${stop.name}`,
       (prev) => ({
@@ -169,11 +449,11 @@ export default function DriverView({
         trips: {
           ...prev.trips,
           [route.id]: {
-            ...prev.trips[route.id],
+            ...(prev.trips[route.id] || {}),
             lastUpdated: Date.now(),
             progress: 0.08,
             stopStatuses: {
-              ...prev.trips[route.id].stopStatuses,
+              ...(prev.trips[route.id]?.stopStatuses || {}),
               [stop.id]: { status: "completed", completedAt: Date.now(), note: "", autoCompleted: false, needsConfirmation: false }
             }
           }
@@ -188,19 +468,33 @@ export default function DriverView({
       }),
       { type: "stop_status", areaId: stop.id, status: "completed", note: "" }
     );
-    if (!offline && backendConnected && getToken("driver")) {
-      try {
-        await driverApi.updateStop(stop.id, { action: "complete" });
-      } catch (err) {
-        addToast(err.message || "Failed to save stop status.", "danger");
-        if (onRefreshDriverRoute) onRefreshDriverRoute();
-        return;
-      }
-    }
     if (!offline) addToast(`${stop.name} marked completed!`, "success");
   };
 
   const confirmGeofenceStop = async (stop) => {
+    if (!offline && backendConnected && getToken("driver")) {
+      try {
+        const res = await driverApi.updateStop(stop.id, { action: "confirm_geofence" });
+        setState((prev) => ({
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: res.data?.trip || {
+              ...(prev.trips[route.id] || {}),
+              stopStatuses: {
+                ...(prev.trips[route.id]?.stopStatuses || {}),
+                [stop.id]: res.data?.stopState
+              }
+            }
+          }
+        }));
+        addToast(`${stop.name} confirmed.`, "success");
+      } catch (err) {
+        handleDriverError(err, "Failed to confirm stop.");
+        if (err?.status !== 401 && onRefreshDriverRoute) onRefreshDriverRoute();
+      }
+      return;
+    }
     enqueueOrRun(
       `Confirm geofence: ${stop.name}`,
       (prev) => ({
@@ -208,11 +502,12 @@ export default function DriverView({
         trips: {
           ...prev.trips,
           [route.id]: {
-            ...prev.trips[route.id],
+            ...(prev.trips[route.id] || {}),
             stopStatuses: {
-              ...prev.trips[route.id].stopStatuses,
+              ...(prev.trips[route.id]?.stopStatuses || {}),
               [stop.id]: {
-                ...prev.trips[route.id].stopStatuses[stop.id],
+                ...(prev.trips[route.id]?.stopStatuses?.[stop.id] || {}),
+                status: "completed",
                 note: "Confirmed by driver after geofence trigger",
                 needsConfirmation: false
               }
@@ -229,15 +524,6 @@ export default function DriverView({
       }),
       { type: "stop_status", areaId: stop.id, status: "completed", note: "Confirmed by driver after geofence trigger" }
     );
-    if (!offline && backendConnected && getToken("driver")) {
-      try {
-        await driverApi.updateStop(stop.id, { action: "confirm_geofence" });
-      } catch (err) {
-        addToast(err.message || "Failed to confirm stop.", "danger");
-        if (onRefreshDriverRoute) onRefreshDriverRoute();
-        return;
-      }
-    }
     if (!offline) addToast(`${stop.name} confirmed.`, "success");
   };
 
@@ -250,7 +536,14 @@ export default function DriverView({
     if (!offline && backendConnected && getToken("driver")) {
       try {
         const res = await driverApi.simulateGeofence();
-        if (onRefreshDriverRoute) await onRefreshDriverRoute();
+        if (res.data?.trip) {
+          setState((prev) => ({
+            ...prev,
+            trips: { ...prev.trips, [route.id]: res.data.trip }
+          }));
+        } else if (onRefreshDriverRoute) {
+          await onRefreshDriverRoute();
+        }
         const hit = res.data?.triggered?.[0];
         if (hit) {
           addToast(`Geofence triggered for ${hit.stopName} (${hit.radiusMeters}m)! Please confirm or correct.`, "success");
@@ -258,7 +551,7 @@ export default function DriverView({
           addToast(`Geofence checked for ${nextPending.name}.`, "success");
         }
       } catch (err) {
-        addToast(err.message || "Geofence trigger failed.", "danger");
+        handleDriverError(err, "Geofence trigger failed.");
       }
       return;
     }
@@ -268,11 +561,11 @@ export default function DriverView({
       trips: {
         ...prev.trips,
         [route.id]: {
-          ...prev.trips[route.id],
+          ...(prev.trips[route.id] || {}),
           lastUpdated: Date.now(),
           progress: 0.08,
           stopStatuses: {
-            ...prev.trips[route.id].stopStatuses,
+            ...(prev.trips[route.id]?.stopStatuses || {}),
             [nextPending.id]: {
               status: "completed",
               completedAt: Date.now(),
@@ -296,6 +589,29 @@ export default function DriverView({
 
   const undoStop = async (stopId, reason = "Driver corrected stop back to pending") => {
     const targetStop = stops.find((x) => x.id === stopId);
+    if (!offline && backendConnected && getToken("driver")) {
+      try {
+        const res = await driverApi.updateStop(stopId, { action: "undo", note: reason });
+        setState((prev) => ({
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: res.data?.trip || {
+              ...(prev.trips[route.id] || {}),
+              stopStatuses: {
+                ...(prev.trips[route.id]?.stopStatuses || {}),
+                [stopId]: res.data?.stopState || { status: "pending", completedAt: null, note: "", autoCompleted: false, needsConfirmation: false }
+              }
+            }
+          }
+        }));
+        addToast(`${targetStop?.name || "Stop"} moved back to pending.`, "warning");
+      } catch (err) {
+        handleDriverError(err, "Failed to reopen stop.");
+        if (err?.status !== 401 && onRefreshDriverRoute) onRefreshDriverRoute();
+      }
+      return;
+    }
     enqueueOrRun(
       `Reopen stop: ${targetStop?.name || stopId}`,
       (prev) => ({
@@ -303,9 +619,9 @@ export default function DriverView({
         trips: {
           ...prev.trips,
           [route.id]: {
-            ...prev.trips[route.id],
+            ...(prev.trips[route.id] || {}),
             stopStatuses: {
-              ...prev.trips[route.id].stopStatuses,
+              ...(prev.trips[route.id]?.stopStatuses || {}),
               [stopId]: { status: "pending", completedAt: null, note: "", autoCompleted: false, needsConfirmation: false }
             }
           }
@@ -320,21 +636,45 @@ export default function DriverView({
       }),
       { type: "stop_status", areaId: stopId, status: "pending", note: reason }
     );
-    if (!offline && backendConnected && getToken("driver")) {
-      try {
-        await driverApi.updateStop(stopId, { action: "undo", note: reason });
-      } catch (err) {
-        addToast(err.message || "Failed to reopen stop.", "danger");
-        if (onRefreshDriverRoute) onRefreshDriverRoute();
-        return;
-      }
-    }
     if (!offline) addToast(`${targetStop?.name || "Stop"} moved back to pending.`, "warning");
   };
 
   const handleSaveDelay = async (e) => {
     e.preventDefault();
     const stop = delayTarget;
+    if (!stop) return;
+    if (!offline && backendConnected && getToken("driver")) {
+      try {
+        const res = await driverApi.updateStop(stop.id, {
+          action: "delay",
+          delayMinutes: Number(delayMinutes),
+          delayReason,
+          note: `${delayReason} (+${delayMinutes}m)`
+        });
+        setState((prev) => ({
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: res.data?.trip || {
+              ...(prev.trips[route.id] || {}),
+              delayMinutes: Number(delayMinutes),
+              delayReason,
+              lastUpdated: Date.now(),
+              stopStatuses: {
+                ...(prev.trips[route.id]?.stopStatuses || {}),
+                [stop.id]: res.data?.stopState || { status: "delayed", completedAt: null, note: `${delayReason} (+${delayMinutes}m)` }
+              }
+            }
+          }
+        }));
+        setDelayTarget(null);
+        addToast(`Delay saved for ${stop.name}.`, "warning");
+      } catch (err) {
+        handleDriverError(err, "Could not save delay.");
+        if (err?.status !== 401 && onRefreshDriverRoute) onRefreshDriverRoute();
+      }
+      return;
+    }
     enqueueOrRun(
       `Delay: ${stop.name} (+${delayMinutes}m)`,
       (prev) => ({
@@ -342,35 +682,64 @@ export default function DriverView({
         trips: {
           ...prev.trips,
           [route.id]: {
-            ...prev.trips[route.id],
+            ...(prev.trips[route.id] || {}),
             delayMinutes: Number(delayMinutes),
             delayReason,
             lastUpdated: Date.now(),
             stopStatuses: {
-              ...prev.trips[route.id].stopStatuses,
+              ...(prev.trips[route.id]?.stopStatuses || {}),
               [stop.id]: { status: "delayed", completedAt: null, note: `${delayReason} (+${delayMinutes}m)` }
             }
           }
         }
       }),
-      { type: "stop_status", areaId: stop.id, status: "delayed", delayMinutes: Number(delayMinutes), note: `${delayReason} (+${delayMinutes}m)` }
+      { type: "stop_status", areaId: stop.id, status: "delayed", delayMinutes: Number(delayMinutes), delayReason, note: `${delayReason} (+${delayMinutes}m)` }
     );
     setDelayTarget(null);
+    if (!offline) addToast(`Delay saved for ${stop.name}.`, "warning");
+  };
+
+  const handleResetTrip = async () => {
     if (!offline && backendConnected && getToken("driver")) {
       try {
-        await driverApi.updateStop(stop.id, {
-          action: "delay",
-          delayMinutes: Number(delayMinutes),
-          delayReason,
-          note: `${delayReason} (+${delayMinutes}m)`
-        });
+        const res = await driverApi.resetTrip();
+        if (res.data) {
+          setState((prev) => ({
+            ...prev,
+            trips: { ...prev.trips, [route.id]: res.data }
+          }));
+        }
+        addToast("Route reset on server.", "success");
       } catch (err) {
-        addToast(err.message || "Could not save delay.", "danger");
-        if (onRefreshDriverRoute) onRefreshDriverRoute();
-        return;
+        handleDriverError(err, "Could not reset route.");
       }
+      return;
     }
-    if (!offline) addToast(`Delay saved for ${stop.name}.`, "warning");
+    enqueueOrRun(
+      `Reset route ${route.id}`,
+      (prev) => {
+        const resetStatuses = {};
+        stops.forEach((s) => {
+          resetStatuses[s.id] = { status: "pending", completedAt: null, note: "", autoCompleted: false, needsConfirmation: false };
+        });
+        return {
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: {
+              ...(prev.trips[route.id] || {}),
+              stopStatuses: resetStatuses,
+              delayMinutes: 0,
+              delayReason: "",
+              progress: 0,
+              lastUpdated: Date.now()
+            }
+          }
+        };
+      },
+      { type: "trip_reset" }
+    );
+    if (!offline) addToast("Route reset.");
   };
 
   const handleIssueSubmit = async (e) => {
@@ -518,18 +887,29 @@ export default function DriverView({
                       type="checkbox"
                       checked={Boolean(trip?.locationSharing)}
                       disabled={!trip?.active}
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const on = e.target.checked;
+                        if (!offline && backendConnected && getToken("driver")) {
+                          try {
+                            const res = await driverApi.setLocationSharing(on);
+                            if (res.data) {
+                              setState((prev) => ({
+                                ...prev,
+                                trips: { ...prev.trips, [route.id]: res.data }
+                              }));
+                            }
+                          } catch (err) {
+                            handleDriverError(err, "Could not update location sharing.");
+                          }
+                          return;
+                        }
                         setState((prev) => ({
                           ...prev,
                           trips: {
                             ...prev.trips,
-                            [route.id]: { ...prev.trips[route.id], locationSharing: on, lastUpdated: on ? Date.now() : prev.trips[route.id].lastUpdated }
+                            [route.id]: { ...(prev.trips[route.id] || {}), locationSharing: on, lastUpdated: on ? Date.now() : prev.trips[route.id]?.lastUpdated }
                           }
                         }));
-                        if (!offline && backendConnected && getToken("driver")) {
-                          driverApi.setLocationSharing(on).catch(() => {});
-                        }
                       }}
                     />
                     <span className="switch-track" />
@@ -588,7 +968,7 @@ export default function DriverView({
                           await driverApi.pingLocation({ lat, lng });
                           addToast("Live GPS ping sent to backend.", "success");
                         } catch (err) {
-                          addToast(err.message || "GPS ping failed.", "danger");
+                          handleDriverError(err, "GPS ping failed.");
                         }
                       }
                     }}
@@ -618,20 +998,7 @@ export default function DriverView({
                 <div><h3 className="card-title">Assigned Streets in Order</h3><p className="card-sub">Large touch controls for mobile drivers</p></div>
                 <button
                   className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setState((prev) => {
-                      const resetStatuses = {};
-                      stops.forEach((s) => { resetStatuses[s.id] = { status: "pending", completedAt: null, note: "" }; });
-                      return {
-                        ...prev,
-                        trips: {
-                          ...prev.trips,
-                          [route.id]: { ...prev.trips[route.id], stopStatuses: resetStatuses, delayMinutes: 0, delayReason: "", progress: 0.1, lastUpdated: Date.now() }
-                        }
-                      };
-                    });
-                    addToast("Route reset.");
-                  }}
+                  onClick={handleResetTrip}
                 >
                   Reset Trip
                 </button>
@@ -697,19 +1064,6 @@ export default function DriverView({
 
           <div className="stack">
             <WardMap state={state} routeId={route.id} showGeofences={state.geofenceAutoComplete} sizeClass="tall" title="Smart Route Navigation & Geofences" nowMs={nowMs} onRefresh={onRefresh} />
-            <div className="card compact" style={{ background: "var(--surface-muted)" }}>
-              <div className="between" style={{ marginBottom: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>COMING LATER</span>
-                <span className="phase-tag later">Later</span>
-              </div>
-              <div className="roadmap-strip">
-                <span className="badge gray">Shift & Attendance Check-in</span>
-                <span className="badge gray">Waste Volume Logging</span>
-                <span className="badge gray">Voice Controls</span>
-                <span className="badge gray">Blocked Road Report</span>
-                <span className="badge gray">Proof of Collection (QR)</span>
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -752,7 +1106,7 @@ export default function DriverView({
           <div className="card">
             <div className="card-header">
               <div>
-                <h3 className="card-title">Vehicle Health & Breakdown Report <span className="phase-tag">Phase 2</span></h3>
+                <h3 className="card-title">Vehicle Health & Breakdown Report</h3>
                 <p className="card-sub">Breakdowns alert Admin immediately for backup vehicle assignment.</p>
               </div>
             </div>

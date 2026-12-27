@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { env } from "../config/env.js";
 import { hashSecret, verifySecret } from "../utils/crypto.js";
 import { AppError } from "../utils/errors.js";
+import { deliverSmsOtp } from "./otpDelivery.js";
 
 function generateOtpCode() {
   if (env.demoOtpEnabled) return env.demoOtp;
@@ -20,17 +21,19 @@ export function createOtpChallenge(state, phone) {
     createdAt: Date.now()
   };
 
-  // Pluggable SMS provider hook (Firebase Auth / MSG91 / Twilio)
-  if (env.smsProvider === "console") {
-    console.log(`[OTP:${env.smsProvider}] Phone=****${phone.slice(-4)} Code=${env.demoOtpEnabled ? code : "******"} (expires in ${env.otpTtlSec}s)`);
-  }
-
   return {
     phone,
+    code,
     expiresAt,
     expiresInSec: env.otpTtlSec,
-    ...(env.demoOtpEnabled ? { demoHint: "Use configured demo OTP for development testing." } : {})
+    ...(env.demoOtpEnabled
+      ? { demoHint: "Dev mode: OTP shown below (configure SMS provider in .env for real SMS).", devOtp: code }
+      : {})
   };
+}
+
+export async function dispatchResidentOtp(phone, code) {
+  return deliverSmsOtp(phone, code, "complaint verification");
 }
 
 export function verifyOtpChallenge(state, phone, code) {

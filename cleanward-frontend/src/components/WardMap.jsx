@@ -1,6 +1,72 @@
-import React, { useState } from "react";
-import { RefreshIcon } from "./Icons.jsx";
-import { getRouteStops, getTruckCoords, isTripStale } from "../data/seedData.js";
+import React, { useEffect, useRef, useState } from "react";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import { PinIcon, RefreshIcon } from "./Icons.jsx";
+import { getDistanceMeters, getRouteStops, isTripStale } from "../data/seedData.js";
+
+const TILE_URL =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+const TILE_ATTR =
+  'Tiles &copy; <a href="https://www.esri.com/" target="_blank" rel="noopener noreferrer">Esri</a> &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors';
+
+function formatDist(meters) {
+  if (!Number.isFinite(meters)) return "";
+  return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${Math.round(meters)} m`;
+}
+
+function getTruckLatLng(areas, trips, routeId) {
+  const stops = getRouteStops(areas, routeId);
+  const trip = trips?.[routeId];
+  if (!stops.length) return { lat: 12.9301, lng: 77.5855, currentIdx: 0, isLiveGps: false };
+
+  const firstIncomplete = stops.findIndex(
+    (s) => (trip?.stopStatuses?.[s.id]?.status || "pending") !== "completed"
+  );
+  const currentIdx = firstIncomplete === -1 ? stops.length - 1 : firstIncomplete;
+
+  if (
+    trip &&
+    Number.isFinite(Number(trip.lastLat)) &&
+    Number.isFinite(Number(trip.lastLng)) &&
+    Math.abs(Number(trip.lastLat)) > 0.01
+  ) {
+    return {
+      lat: Number(trip.lastLat),
+      lng: Number(trip.lastLng),
+      currentIdx,
+      isLiveGps: true
+    };
+  }
+
+  if (stops.length === 1 || firstIncomplete === -1) {
+    const s = stops[currentIdx];
+    return { lat: s.lat, lng: s.lng, currentIdx, isLiveGps: false };
+  }
+
+  const rawSeg = Math.max(0, firstIncomplete - 0.55 + ((trip?.progress || 0) % 0.45));
+  const clamped = Math.min(stops.length - 1, Math.max(0, rawSeg));
+  const i0 = Math.floor(clamped);
+  const i1 = Math.min(stops.length - 1, i0 + 1);
+  const frac = clamped - i0;
+  return {
+    lat: stops[i0].lat + (stops[i1].lat - stops[i0].lat) * frac,
+    lng: stops[i0].lng + (stops[i1].lng - stops[i0].lng) * frac,
+    currentIdx,
+    isLiveGps: false
+  };
+}
+
+function mapsSearchUrl(lat, lng) {
+  return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=17/${lat}/${lng}`;
+}
+
+function mapsDirectionsUrl(destLat, destLng, origin = null) {
+  const base = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${destLat},${destLng}`)}`;
+  if (origin && Number.isFinite(origin.lat) && Number.isFinite(origin.lng)) {
+    return `${base}&origin=${encodeURIComponent(`${origin.lat},${origin.lng}`)}`;
+  }
+  return base;
+}
 
 export default function WardMap({
   state,
@@ -13,191 +79,392 @@ export default function WardMap({
   nowMs,
   onRefresh
 }) {
-  const [zoom, setZoom] = useState(1);
-  const [selectedStopId, setSelectedStopId] = useState(null);
+  const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const tileRef = useRef(null);
+  const layerGroupRef = useRef(null);
+  const userGroupRef = useRef(null);
+  const hasFitOnceRef = useRef(false);
+
+  const [userLocation, setUserLocation] = useState(null);
+  const [locating, setLocating] = useState(false);
+  const [locError, setLocError] = useState("");
+  const [zoomPct, setZoomPct] = useState(14);
 
   const visibleRoutes = routeId
     ? state.routes.filter((r) => r.id === routeId)
     : state.routes;
   const stopsToShow = routeId ? getRouteStops(state.areas, routeId) : state.areas;
-  const selectedStop = selectedStopId
-    ? state.areas.find((a) => a.id === selectedStopId)
-    : null;
+
+  const nearestStop =
+    userLocation && stopsToShow.length
+      ? stopsToShow
+          .map((s) => ({
+            stop: s,
+            dist: getDistanceMeters(userLocation.lat, userLocation.lng, s.lat, s.lng)
+          }))
+          .sort((a, b) => a.dist - b.dist)[0]
+      : null;
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const first = stopsToShow[0] || { lat: 12.9301, lng: 77.5855 };
+    const map = L.map(containerRef.current, {
+      center: [first.lat, first.lng],
+      zoom: 14,
+      zoomControl: true,
+      scrollWheelZoom: true
+    });
+
+    tileRef.current = L.tileLayer(TILE_URL, {
+      attribution: TILE_ATTR,
+      maxZoom: 19
+    }).addTo(map);
+
+    layerGroupRef.current = L.layerGroup().addTo(map);
+    userGroupRef.current = L.layerGroup().addTo(map);
+    map.on("zoomend", () => setZoomPct(map.getZoom()));
+
+    mapRef.current = map;
+    const resizeTimer = setTimeout(() => {
+      if (mapRef.current === map) map.invalidateSize();
+    }, 150);
+
+    return () => {
+      clearTimeout(resizeTimer);
+      map.remove();
+      mapRef.current = null;
+      tileRef.current = null;
+      layerGroupRef.current = null;
+      userGroupRef.current = null;
+      hasFitOnceRef.current = false;
+    };
+  }, []);
+
+  // Draw routes, geofence circles, stop pins, overflow markers & live trucks
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = layerGroupRef.current;
+    if (!map || !group) return;
+
+    group.clearLayers();
+    const bounds = [];
+
+    // Route polylines
+    visibleRoutes.forEach((route, rIdx) => {
+      const stops = getRouteStops(state.areas, route.id);
+      if (stops.length < 2) return;
+      const trip = state.trips[route.id];
+      const color = rIdx === 0 ? "#059669" : "#2563eb";
+      const latlngs = stops.map((s) => [s.lat, s.lng]);
+
+      L.polyline(latlngs, {
+        color,
+        weight: 4,
+        opacity: 0.45,
+        dashArray: "8 8",
+        lineCap: "round",
+        lineJoin: "round"
+      }).addTo(group);
+
+      if (trip?.active) {
+        const truckPos = getTruckLatLng(state.areas, state.trips, route.id);
+        const completedLatLngs = stops
+          .filter((_, i) => i <= Math.max(0, truckPos.currentIdx - 1))
+          .map((s) => [s.lat, s.lng]);
+        completedLatLngs.push([truckPos.lat, truckPos.lng]);
+
+        L.polyline(completedLatLngs, {
+          color,
+          weight: 5,
+          opacity: 0.92,
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(group);
+      }
+    });
+
+    // Overflow report markers
+    if (showOverflow) {
+      (state.overflowReports || []).forEach((rep) => {
+        const a = state.areas.find((x) => x.id === rep.areaId);
+        const lat = Number.isFinite(Number(rep.lat)) ? Number(rep.lat) : a?.lat;
+        const lng = Number.isFinite(Number(rep.lng)) ? Number(rep.lng) : a?.lng;
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+        const icon = L.divIcon({
+          className: "cw-marker-wrap",
+          html: `<div class="cw-overflow-pin">!</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12]
+        });
+
+        L.marker([lat, lng], { icon, zIndexOffset: 250 })
+          .bindPopup(`
+            <div class="cw-popup">
+              <div class="cw-popup-title" style="color:#be123c;">${rep.id} · ${rep.category}</div>
+              <div class="cw-popup-meta">Severity: <strong>${rep.severity}</strong> · ${rep.confirmations} confirm(s)</div>
+              ${rep.description ? `<div class="cw-popup-sub">${rep.description}</div>` : ""}
+              <div class="cw-popup-links">
+                <a href="${mapsDirectionsUrl(lat, lng, userLocation)}" target="_blank" rel="noopener noreferrer">Directions ↗</a>
+              </div>
+            </div>
+          `)
+          .addTo(group);
+      });
+    }
+
+    // Stop markers & geofence circles
+    stopsToShow.forEach((stop) => {
+      const stObj = state.trips[stop.routeId]?.stopStatuses?.[stop.id] || { status: "pending" };
+      const st = stObj.status;
+      const isUser = stop.id === highlightAreaId;
+      const statusClass =
+        st === "completed"
+          ? stObj.needsConfirmation
+            ? "geo"
+            : "done"
+          : st === "delayed"
+          ? "delayed"
+          : "pending";
+      const symbol = st === "completed" ? (stObj.needsConfirmation ? "?" : "✓") : stop.order;
+      bounds.push([stop.lat, stop.lng]);
+
+      if (showGeofences) {
+        L.circle([stop.lat, stop.lng], {
+          radius: stop.geofenceRadius || 100,
+          color: stObj.needsConfirmation ? "#0d9488" : "#059669",
+          weight: 1.5,
+          dashArray: "5 4",
+          fillColor: st === "completed" ? "#10b981" : "#0d9488",
+          fillOpacity: 0.1
+        }).addTo(group);
+      }
+
+      const icon = L.divIcon({
+        className: "cw-marker-wrap",
+        html: `<div class="cw-stop-pin ${statusClass} ${isUser ? "user-area" : ""}">${symbol}</div>`,
+        iconSize: [isUser ? 34 : 28, isUser ? 34 : 28],
+        iconAnchor: [isUser ? 17 : 14, isUser ? 17 : 14]
+      });
+
+      L.marker([stop.lat, stop.lng], { icon, zIndexOffset: isUser ? 200 : 100 })
+        .bindPopup(`
+          <div class="cw-popup">
+            <div class="cw-popup-title">${stop.name}</div>
+            <div class="cw-popup-sub">${stop.street}</div>
+            <div class="cw-popup-meta">
+              Stop #${stop.order} · ${st.toUpperCase()} · Sched ${stop.scheduledTime}
+            </div>
+            <div class="cw-popup-sub">
+              Geofence: ${stop.geofenceRadius || 100}m${stObj.autoCompleted ? " · Auto-detected" : ""}
+            </div>
+            <div class="cw-popup-sub tabular">${stop.lat.toFixed(5)}, ${stop.lng.toFixed(5)}</div>
+            <div class="cw-popup-links">
+              <a href="${mapsDirectionsUrl(stop.lat, stop.lng, userLocation)}" target="_blank" rel="noopener noreferrer">Directions ↗</a>
+              <a href="${mapsSearchUrl(stop.lat, stop.lng)}" target="_blank" rel="noopener noreferrer">View Pin ↗</a>
+            </div>
+          </div>
+        `)
+        .addTo(group);
+    });
+
+    // Live truck markers
+    visibleRoutes.forEach((route, rIdx) => {
+      const trip = state.trips[route.id];
+      if (!trip?.active) return;
+      const pos = getTruckLatLng(state.areas, state.trips, route.id);
+      const stale = isTripStale(trip, nowMs);
+      const veh = state.vehicles.find((v) => v.id === route.vehicleId);
+      const bg = stale
+        ? "#475569"
+        : trip.delayMinutes >= 8
+        ? "#d97706"
+        : rIdx === 0
+        ? "#065f46"
+        : "#1d4ed8";
+      const label = (veh ? veh.reg.slice(-4) : "TRK") + (stale ? " · STALE" : "");
+      bounds.push([pos.lat, pos.lng]);
+
+      const icon = L.divIcon({
+        className: "cw-marker-wrap",
+        html: `
+          <div class="cw-truck-pin ${stale ? "stale" : ""}" style="--trk-color:${bg};">
+            <span class="cw-truck-tag">${label}</span>
+            <span class="cw-truck-dot">🚛</span>
+          </div>`,
+        iconSize: [78, 52],
+        iconAnchor: [39, 36]
+      });
+
+      L.marker([pos.lat, pos.lng], { icon, zIndexOffset: 400 })
+        .bindPopup(`
+          <div class="cw-popup">
+            <div class="cw-popup-title">🚛 ${veh?.reg || "Collection Vehicle"}</div>
+            <div class="cw-popup-sub">${route.name}</div>
+            <div class="cw-popup-meta">
+              ${stale ? "⚠️ GPS stale — schedule fallback" : pos.isLiveGps ? "🟢 Live GPS signal" : "📍 Route estimate"}
+              ${trip.delayMinutes ? ` · +${trip.delayMinutes}m delay` : ""}
+            </div>
+            <div class="cw-popup-links">
+              <a href="${mapsDirectionsUrl(pos.lat, pos.lng, userLocation)}" target="_blank" rel="noopener noreferrer">Navigate ↗</a>
+            </div>
+          </div>
+        `)
+        .addTo(group);
+    });
+
+    if (!hasFitOnceRef.current && bounds.length > 0) {
+      map.fitBounds(bounds, { padding: [38, 38], maxZoom: 15 });
+      hasFitOnceRef.current = true;
+    }
+  }, [
+    state.areas,
+    state.routes,
+    state.trips,
+    state.vehicles,
+    state.overflowReports,
+    routeId,
+    highlightAreaId,
+    showOverflow,
+    showGeofences,
+    nowMs,
+    userLocation
+  ]);
+
+  // Draw user live GPS location marker & accuracy circle
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = userGroupRef.current;
+    if (!map || !group) return;
+    group.clearLayers();
+    if (!userLocation) return;
+
+    L.circle([userLocation.lat, userLocation.lng], {
+      radius: Math.max(20, Math.min(400, userLocation.accuracy || 40)),
+      color: "#2563eb",
+      weight: 1,
+      opacity: 0.45,
+      fillColor: "#3b82f6",
+      fillOpacity: 0.14
+    }).addTo(group);
+
+    const icon = L.divIcon({
+      className: "cw-marker-wrap",
+      html: `<div class="cw-user-dot"></div>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9]
+    });
+
+    L.marker([userLocation.lat, userLocation.lng], { icon, zIndexOffset: 500 })
+      .bindPopup(`<div class="cw-popup"><div class="cw-popup-title">Your Live Location</div><div class="cw-popup-sub tabular">${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}</div></div>`)
+      .addTo(group);
+
+    map.flyTo([userLocation.lat, userLocation.lng], Math.max(map.getZoom(), 15), { duration: 0.6 });
+  }, [userLocation]);
+
+  const handleFit = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    const pts = stopsToShow.map((s) => [s.lat, s.lng]);
+    if (userLocation) pts.push([userLocation.lat, userLocation.lng]);
+    if (pts.length > 0) {
+      map.fitBounds(pts, { padding: [38, 38], maxZoom: 15 });
+    }
+  };
+
+  const handleLocateMe = () => {
+    setLocError("");
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setLocError("Geolocation is not supported in this browser.");
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setUserLocation({
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy
+        });
+        setLocating(false);
+      },
+      (err) => {
+        setLocating(false);
+        setLocError(
+          err.code === 1
+            ? "Location permission denied. Allow location access in browser settings."
+            : "Could not read your GPS position. Try again."
+        );
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+    );
+  };
 
   return (
     <div className="card map-card">
       <div className="map-head">
         <div>
           <div className="card-title" style={{ fontSize: 15 }}>{title}</div>
-          <div className="card-sub">Tap any stop marker to inspect details · OSM coordinates ready</div>
+          <div className="card-sub">Live street map · Tap any pin for details & directions</div>
         </div>
-        <button className="btn btn-secondary btn-sm" onClick={onRefresh}>
-          <RefreshIcon /> Refresh
-        </button>
+        <div className="row-wrap" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleLocateMe}
+            disabled={locating}
+            title="Show your live GPS location & nearest stop"
+          >
+            <PinIcon /> {locating ? "Locating…" : "My Location"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleFit}
+            title="Fit all route stops on screen"
+          >
+            Fit
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={onRefresh}>
+            <RefreshIcon /> Refresh
+          </button>
+        </div>
       </div>
 
-      <div className={`map-viewport ${sizeClass}`}>
-        {selectedStop && (
-          <div className="map-tooltip">
-            <div style={{ fontWeight: 700 }}>{selectedStop.name}</div>
-            <div style={{ opacity: 0.85, marginTop: 2 }}>{selectedStop.street}</div>
-            <div style={{ marginTop: 4, fontSize: 11, opacity: 0.9 }}>
-              Stop #{selectedStop.order} ·{" "}
-              {(state.trips[selectedStop.routeId]?.stopStatuses?.[selectedStop.id]?.status || "pending").toUpperCase()}{" "}
-              · Sched {selectedStop.scheduledTime}
-            </div>
-            <div style={{ fontSize: 10.5, opacity: 0.78, marginTop: 2 }}>
-              Geofence: {selectedStop.geofenceRadius || 100}m
-              {state.trips[selectedStop.routeId]?.stopStatuses?.[selectedStop.id]?.autoCompleted ? " · Auto-detected" : ""}
-            </div>
-            <div style={{ fontSize: 10.5, opacity: 0.7, marginTop: 2 }}>
-              {selectedStop.lat.toFixed(4)}, {selectedStop.lng.toFixed(4)}
-            </div>
-          </div>
-        )}
-
-        <div className="map-controls">
-          <button className="map-ctrl-btn" onClick={() => setZoom((z) => Math.min(1.65, Number((z + 0.15).toFixed(2))))} title="Zoom in">+</button>
-          <button className="map-ctrl-btn" onClick={() => setZoom((z) => Math.max(0.85, Number((z - 0.15).toFixed(2))))} title="Zoom out">−</button>
-          <button className="map-ctrl-btn" onClick={() => setZoom(1)} title="Reset zoom" style={{ fontSize: 11 }}>1×</button>
+      {(userLocation || locError) && (
+        <div className={`map-loc-bar ${locError ? "error" : ""}`}>
+          {locError ? (
+            <span>{locError}</span>
+          ) : (
+            <>
+              <span className="tabular">
+                <strong>Your GPS:</strong> {userLocation.lat.toFixed(5)}, {userLocation.lng.toFixed(5)}
+                {nearestStop && (
+                  <>
+                    {" "}· Nearest stop: <strong>{nearestStop.stop.name}</strong> ({formatDist(nearestStop.dist)})
+                  </>
+                )}
+              </span>
+              {nearestStop && (
+                <a
+                  href={mapsDirectionsUrl(nearestStop.stop.lat, nearestStop.stop.lng, userLocation)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="map-inline-link"
+                >
+                  Directions ↗
+                </a>
+              )}
+            </>
+          )}
         </div>
+      )}
 
-        <svg
-          className="map-svg"
-          viewBox="0 0 680 370"
-          style={{ transform: `scale(${zoom})` }}
-          role="img"
-          aria-label="Interactive garbage collection route map"
-        >
-          <rect x="0" y="0" width="680" height="370" fill="#eef3ec" />
-          <path d="M 35 30 Q 115 10 155 65 Q 130 105 55 95 Z" fill="#cfe6c9" />
-          <text x="90" y="65" fontSize="10" fill="#3a6b35" fontWeight="600" textAnchor="middle">Madhavan Park</text>
-          <ellipse cx="475" cy="315" rx="70" ry="34" fill="#cde3f3" />
-          <text x="475" y="319" fontSize="10" fill="#25638b" fontWeight="600" textAnchor="middle">Byrasandra Lake</text>
-          <rect x="520" y="42" width="125" height="60" rx="10" fill="#dfeae0" />
-          <text x="582" y="75" fontSize="10" fill="#4f6d55" fontWeight="600" textAnchor="middle">Tilak Nagar Zone</text>
-          <rect x="190" y="150" width="85" height="45" rx="8" fill="#e4e8e1" />
-          <text x="232" y="176" fontSize="9.5" fill="#5e6b62" textAnchor="middle">Market Block</text>
-
-          <g stroke="#ffffff" strokeWidth="10" strokeLinecap="round">
-            <line x1="0" y1="120" x2="680" y2="120" />
-            <line x1="0" y1="225" x2="680" y2="225" />
-            <line x1="120" y1="0" x2="120" y2="370" />
-            <line x1="255" y1="0" x2="255" y2="370" />
-            <line x1="395" y1="0" x2="395" y2="370" />
-            <line x1="545" y1="0" x2="545" y2="370" />
-          </g>
-          <g stroke="#d9e2d8" strokeWidth="4" strokeLinecap="round">
-            <line x1="0" y1="62" x2="680" y2="62" />
-            <line x1="0" y1="295" x2="680" y2="295" />
-            <line x1="45" y1="320" x2="610" y2="35" />
-            <line x1="65" y1="18" x2="640" y2="345" />
-          </g>
-          <g fill="#738477" fontSize="9" fontWeight="600">
-            <text x="16" y="114">11th Main Rd</text>
-            <text x="16" y="219">Bull Temple Rd</text>
-            <text x="552" y="195">28th Cross</text>
-          </g>
-
-          {visibleRoutes.map((route, rIdx) => {
-            const stops = getRouteStops(state.areas, route.id);
-            if (stops.length < 2) return null;
-            const trip = state.trips[route.id];
-            const color = rIdx === 0 ? "#155e36" : "#1d4ed8";
-            const allPts = stops.map((s) => `${s.x},${s.y}`).join(" ");
-            const truck = getTruckCoords(state.areas, state.trips, route.id);
-            const completedPts = stops
-              .filter((_, i) => i <= Math.max(0, truck.currentIdx - 1))
-              .map((s) => `${s.x},${s.y}`);
-            completedPts.push(`${truck.x},${truck.y}`);
-            return (
-              <g key={route.id}>
-                <polyline points={allPts} fill="none" stroke={color} strokeWidth="5" strokeOpacity="0.24" strokeDasharray="8 7" strokeLinecap="round" strokeLinejoin="round" />
-                {trip?.active && (
-                  <polyline points={completedPts.join(" ")} fill="none" stroke={color} strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
-                )}
-              </g>
-            );
-          })}
-
-          {showOverflow &&
-            state.overflowReports.map((rep) => {
-              const a = state.areas.find((x) => x.id === rep.areaId);
-              if (!a) return null;
-              return (
-                <g key={rep.id} transform={`translate(${a.x + 18}, ${a.y - 18})`}>
-                  <circle r="9" fill="#dc2626" stroke="#fff" strokeWidth="2" />
-                  <text y="3.5" textAnchor="middle" fill="#fff" fontSize="10" fontWeight="800">!</text>
-                </g>
-              );
-            })}
-
-          {stopsToShow.map((stop) => {
-            const stObj = state.trips[stop.routeId]?.stopStatuses?.[stop.id] || { status: "pending" };
-            const st = stObj.status;
-            const isUser = stop.id === highlightAreaId;
-            const isSelected = stop.id === selectedStopId;
-            const fill = st === "completed" ? (stObj.needsConfirmation ? "#0d9488" : "#16a34a") : st === "delayed" ? "#d97706" : "#ffffff";
-            const stroke = st === "completed" ? (stObj.needsConfirmation ? "#0f766e" : "#14532d") : st === "delayed" ? "#92400e" : "#155e36";
-            const textFill = st === "pending" ? "#102016" : "#ffffff";
-            const label = stop.name.length > 15 ? `${stop.name.slice(0, 14)}…` : stop.name;
-            const fencePx = Math.max(20, Math.min(38, Math.round((stop.geofenceRadius || 100) * 0.28)));
-            return (
-              <g
-                key={stop.id}
-                style={{ cursor: "pointer" }}
-                onClick={() => setSelectedStopId((cur) => (cur === stop.id ? null : stop.id))}
-              >
-                {showGeofences && (
-                  <circle
-                    cx={stop.x}
-                    cy={stop.y}
-                    r={fencePx}
-                    fill={st === "completed" ? "rgba(16,185,129,0.08)" : "rgba(13,148,136,0.06)"}
-                    stroke={stObj.needsConfirmation ? "#0d9488" : "rgba(13,148,136,0.45)"}
-                    strokeWidth="1.4"
-                    strokeDasharray="4 3"
-                  />
-                )}
-                {isUser && <circle cx={stop.x} cy={stop.y} r="22" fill="rgba(29,78,216,0.16)" stroke="#1d4ed8" strokeWidth="2" strokeDasharray="4 3" />}
-                {isSelected && <circle cx={stop.x} cy={stop.y} r="18" fill="none" stroke="#102016" strokeWidth="2" />}
-                <circle cx={stop.x} cy={stop.y} r="12" fill={fill} stroke={stroke} strokeWidth="2.5" />
-                <text x={stop.x} y={stop.y + 4} textAnchor="middle" fontSize="11" fontWeight="800" fill={textFill}>
-                  {st === "completed" ? (stObj.needsConfirmation ? "?" : "✓") : stop.order}
-                </text>
-                <rect x={stop.x - 46} y={stop.y + 15} width="92" height="17" rx="5" fill="rgba(255,255,255,0.9)" stroke="rgba(16,32,22,0.12)" />
-                <text x={stop.x} y={stop.y + 27} textAnchor="middle" fontSize="9.5" fontWeight="700" fill="#102016">{label}</text>
-              </g>
-            );
-          })}
-
-          {visibleRoutes.map((route, rIdx) => {
-            const trip = state.trips[route.id];
-            if (!trip?.active) return null;
-            const pos = getTruckCoords(state.areas, state.trips, route.id);
-            const stale = isTripStale(trip, nowMs);
-            const veh = state.vehicles.find((v) => v.id === route.vehicleId);
-            const color = stale ? "#475569" : trip.delayMinutes >= 8 ? "#d97706" : rIdx === 0 ? "#14532d" : "#1d4ed8";
-            return (
-              <g key={`trk-${route.id}`} transform={`translate(${pos.x}, ${pos.y})`}>
-                {!stale && (
-                  <circle r="24" fill={color} fillOpacity="0.18">
-                    <animate attributeName="r" values="16;28;16" dur="2.2s" repeatCount="indefinite" />
-                    <animate attributeName="fill-opacity" values="0.28;0.04;0.28" dur="2.2s" repeatCount="indefinite" />
-                  </circle>
-                )}
-                <circle r="16" fill={color} stroke="#fff" strokeWidth="3" />
-                <text y="4" textAnchor="middle" fontSize="12" fill="#fff">🚛</text>
-                <rect x="-38" y="-34" width="76" height="16" rx="5" fill={color} />
-                <text y="-23" textAnchor="middle" fontSize="9" fontWeight="700" fill="#fff">
-                  {(veh ? veh.reg.slice(-4) : "TRK") + (stale ? " · STALE" : "")}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-
-        <div className="map-attribution">Offline Vector View · Production target: Leaflet + OpenStreetMap</div>
+      <div className={`map-viewport ${sizeClass}`}>
+        <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
       </div>
 
       <div className="map-legend">
@@ -205,11 +472,11 @@ export default function WardMap({
           <span className="legend-item"><span className="legend-swatch" style={{ background: "#16a34a" }} />Completed</span>
           {showGeofences && <span className="legend-item"><span className="legend-swatch" style={{ background: "#0d9488" }} />Geofence Auto</span>}
           <span className="legend-item"><span className="legend-swatch" style={{ background: "#d97706" }} />Delayed</span>
-          <span className="legend-item"><span className="legend-swatch" style={{ background: "#fff", border: "2px solid #155e36" }} />Pending</span>
-          {highlightAreaId && <span className="legend-item"><span className="legend-swatch" style={{ background: "#1d4ed8" }} />Your Area</span>}
+          <span className="legend-item"><span className="legend-swatch" style={{ background: "#fff", border: "2px solid #059669" }} />Pending</span>
+          {highlightAreaId && <span className="legend-item"><span className="legend-swatch" style={{ background: "#2563eb" }} />Your Area</span>}
           {showOverflow && <span className="legend-item"><span className="legend-swatch" style={{ background: "#dc2626" }} />Overflow Report</span>}
         </div>
-        <span className="tabular" style={{ fontWeight: 600 }}>Zoom {Math.round(zoom * 100)}%</span>
+        <span className="tabular" style={{ fontWeight: 600 }}>Zoom {zoomPct}×</span>
       </div>
     </div>
   );

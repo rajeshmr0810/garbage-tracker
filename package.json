@@ -3,14 +3,22 @@
   "private": true,
   "version": "2.0.0",
   "type": "module",
-  "description": "CleanWard Municipal Garbage Collection Tracker (PRD Version 2) — React Frontend + Node/Express/Socket.IO Live Server.",
+  "description": "CleanWard Municipal Garbage Collection Tracker (PRD Version 2) — React Frontend + Node/Express/Socket.IO Live Server + PostgreSQL + Redis.",
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "install:all": "npm --prefix cleanward-backend install && npm --prefix cleanward-frontend install",
     "build": "npm --prefix cleanward-frontend run build",
     "start": "npm --prefix cleanward-backend start",
     "start:live": "npm run build && npm start",
-    "test": "npm --prefix cleanward-backend test"
+    "test": "npm --prefix cleanward-backend test",
+    "services:up": "docker compose up -d",
+    "services:down": "docker compose down",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "db:logs": "docker compose logs -f postgres",
+    "db:migrate": "npm --prefix cleanward-backend run db:migrate",
+    "redis:up": "docker compose up -d redis",
+    "redis:logs": "docker compose logs -f redis"
   },
   "engines": {
     "node": ">=18.18.0"
