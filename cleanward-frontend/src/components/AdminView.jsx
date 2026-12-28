@@ -47,6 +47,7 @@ export default function AdminView({
   const [editingDriver, setEditingDriver] = useState(null);
   const [editingRoute, setEditingRoute] = useState(null);
   const [editingVehicle, setEditingVehicle] = useState(null);
+  const [assigningPath, setAssigningPath] = useState(null); // { vehicleId, routeId, driverId, startScheduled, fromName, fromLat, fromLng, toName, toLat, toLng, pickTarget: "from"|"to"|null }
   const [backupRouteId, setBackupRouteId] = useState(null);
   const [backupVehicleId, setBackupVehicleId] = useState("");
   const [backupReason, setBackupReason] = useState("Vehicle breakdown — backup dispatched");
@@ -493,6 +494,28 @@ export default function AdminView({
     const firstCand = state.vehicles.find((v) => v.id !== r?.vehicleId);
     setBackupRouteId(routeId);
     setBackupVehicleId(firstCand?.id || "");
+  };
+
+  const openVehiclePathModal = ({ vehicleId = "", routeId = "" } = {}) => {
+    const routeObj = routeId
+      ? state.routes.find((x) => x.id === routeId)
+      : vehicleId
+      ? state.routes.find((x) => x.vehicleId === vehicleId)
+      : state.routes[0] || null;
+    const resolvedVehId = vehicleId || routeObj?.vehicleId || state.vehicles[0]?.id || "";
+    setAssigningPath({
+      vehicleId: resolvedVehId,
+      routeId: routeObj?.id || "",
+      driverId: routeObj?.driverId || "",
+      startScheduled: String(routeObj?.startScheduled || "07:00").slice(0, 5),
+      fromName: routeObj?.origin?.name || "",
+      fromLat: routeObj?.origin?.lat ?? "",
+      fromLng: routeObj?.origin?.lng ?? "",
+      toName: routeObj?.destination?.name || "",
+      toLat: routeObj?.destination?.lat ?? "",
+      toLng: routeObj?.destination?.lng ?? "",
+      pickTarget: "from"
+    });
   };
 
   const confirmBackup = async (e) => {
@@ -1016,6 +1039,15 @@ export default function AdminView({
                   <div className="row-wrap" style={{ gap: 6 }}>
                     <button
                       type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={state.vehicles.length === 0}
+                      onClick={() => openVehiclePathModal()}
+                      title={state.vehicles.length === 0 ? "Add a vehicle first" : "Assign where a vehicle goes (From → To)"}
+                    >
+                      From → To
+                    </button>
+                    <button
+                      type="button"
                       className="btn btn-primary btn-sm"
                       onClick={() => setShowRouteModal(true)}
                     >
@@ -1047,11 +1079,21 @@ export default function AdminView({
                       <div key={r.id} className="card compact" style={{ background: "var(--surface-muted)" }}>
                         <div className="between"><strong>{r.name}</strong><span className={`badge ${stale ? "amber" : t?.active ? "green" : "gray"}`}>{stale ? "Location Stale" : t?.active ? "On Route" : "Idle"}</span></div>
                         <div className="help" style={{ marginTop: 4 }}>{v?.reg || "—"} · {d?.name || "—"} · {fmtAgo(t?.lastUpdated, nowMs)}</div>
+                        {(r.origin?.name || r.destination?.name) && (
+                          <div className="help" style={{ marginTop: 4, fontWeight: 600, color: "var(--primary)" }}>
+                            Path: {r.origin?.name || "Start"} → {r.destination?.name || "End"}
+                          </div>
+                        )}
                         <div className="progress-row" style={{ marginTop: 8 }}>
                           <div className="between help"><span>Progress</span><span className="tabular">{done}/{stops.length} stops</span></div>
                           <div className="progress-track"><div className={`progress-fill ${stale ? "amber" : ""}`} style={{ width: `${Math.round((done / Math.max(1, stops.length)) * 100)}%` }} /></div>
                         </div>
                         <div className="row-wrap" style={{ marginTop: 10 }}>
+                          {r.vehicleId && (
+                            <button className="btn btn-primary btn-sm" onClick={() => openVehiclePathModal({ vehicleId: r.vehicleId, routeId: r.id })}>
+                              From → To
+                            </button>
+                          )}
                           <button className="btn btn-secondary btn-sm" onClick={() => openBackup(r.id)}><SwapIcon /> Reassign Backup</button>
                           {t?.delayMinutes > 0 && <span className="badge amber">+{t.delayMinutes}m delay</span>}
                         </div>
@@ -1377,6 +1419,14 @@ export default function AdminView({
                           {r.ward} · Starts <strong>{r.startScheduled}</strong> · {routeStops.length} stop(s)<br />
                           Vehicle: <strong>{v?.reg || "Unassigned"}</strong>{v ? ` (${v.type}, Fuel ${v.fuel ?? 0}%)` : ""}<br />
                           Driver: <strong>{d ? `${d.name} (${d.code})` : "Unassigned"}</strong>
+                          {(r.origin?.name || r.destination?.name) && (
+                            <>
+                              <br />
+                              <span style={{ color: "var(--primary)", fontWeight: 700 }}>
+                                From → To: {r.origin?.name || "—"} → {r.destination?.name || "—"}
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         {/* Custom stops list inside each route card */}
@@ -1468,6 +1518,14 @@ export default function AdminView({
                             }}
                           >
                             <PlusIcon /> Add Stop
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            disabled={state.vehicles.length === 0}
+                            onClick={() => openVehiclePathModal({ vehicleId: r.vehicleId || "", routeId: r.id })}
+                          >
+                            From → To
                           </button>
                           {routeStops.length >= 2 && (
                             <button
@@ -1828,6 +1886,14 @@ export default function AdminView({
                             <td className="tabular">{v.fuel}%</td>
                             <td>
                               <div className="row-wrap" style={{ gap: 4 }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => openVehiclePathModal({ vehicleId: v.id, routeId: v.assignedRouteId || "" })}
+                                  title="Assign where this vehicle goes (From → To)"
+                                >
+                                  From → To
+                                </button>
                                 <button className="btn btn-secondary btn-sm" onClick={() => setEditingVehicle({ ...v })}><EditIcon /></button>
                                 <button
                                   className="btn btn-danger-soft btn-sm"
@@ -2844,7 +2910,13 @@ export default function AdminView({
                   ward: editingRoute.ward.trim(),
                   startScheduled: editingRoute.startScheduled.trim(),
                   vehicleId: assignedVehicleId,
-                  driverId: editingRoute.driverId || null
+                  driverId: editingRoute.driverId || null,
+                  origin: editingRoute.originName != null
+                    ? (editingRoute.originName.trim() ? { name: editingRoute.originName.trim(), lat: editingRoute.origin?.lat ?? null, lng: editingRoute.origin?.lng ?? null } : null)
+                    : editingRoute.origin,
+                  destination: editingRoute.destinationName != null
+                    ? (editingRoute.destinationName.trim() ? { name: editingRoute.destinationName.trim(), lat: editingRoute.destination?.lat ?? null, lng: editingRoute.destination?.lng ?? null } : null)
+                    : editingRoute.destination
                 });
                 if (onRefreshAdmin) await onRefreshAdmin();
                 setEditingRoute(null);
@@ -2878,6 +2950,26 @@ export default function AdminView({
                 <option value="">— Unassigned —</option>
                 {state.drivers.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
               </select>
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>From (Start Point)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Municipal Depot"
+                  value={editingRoute.originName ?? editingRoute.origin?.name ?? ""}
+                  onChange={(e) => setEditingRoute((r) => ({ ...r, originName: e.target.value }))}
+                />
+              </div>
+              <div className="field">
+                <label>To (Destination)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Ward 29 Transfer Station"
+                  value={editingRoute.destinationName ?? editingRoute.destination?.name ?? ""}
+                  onChange={(e) => setEditingRoute((r) => ({ ...r, destinationName: e.target.value }))}
+                />
+              </div>
             </div>
             <button type="submit" className="btn btn-primary btn-lg">Save Route</button>
           </form>
@@ -3175,6 +3267,220 @@ export default function AdminView({
             </div>
             <div className="field"><label>Reason</label><input className="input" value={backupReason} onChange={(e) => setBackupReason(e.target.value)} required /></div>
             <button type="submit" className="btn btn-primary btn-lg">Confirm Backup Assignment</button>
+          </form>
+        </Modal>
+      )}
+
+      {assigningPath && (
+        <Modal
+          title="Assign Vehicle Path (From → To)"
+          onClose={() => setAssigningPath(null)}
+        >
+          <form
+            className="stack-sm"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!assigningPath.vehicleId) {
+                addToast("Select a vehicle first.", "warning");
+                return;
+              }
+              if (!assigningPath.fromName.trim() || !assigningPath.toName.trim()) {
+                addToast("Enter both 'From' and 'To' locations.", "warning");
+                return;
+              }
+              const payload = {
+                routeId: assigningPath.routeId || undefined,
+                driverId: assigningPath.driverId || null,
+                startScheduled: assigningPath.startScheduled || "07:00",
+                origin: {
+                  name: assigningPath.fromName.trim(),
+                  lat: assigningPath.fromLat !== "" && assigningPath.fromLat != null ? Number(assigningPath.fromLat) : null,
+                  lng: assigningPath.fromLng !== "" && assigningPath.fromLng != null ? Number(assigningPath.fromLng) : null
+                },
+                destination: {
+                  name: assigningPath.toName.trim(),
+                  lat: assigningPath.toLat !== "" && assigningPath.toLat != null ? Number(assigningPath.toLat) : null,
+                  lng: assigningPath.toLng !== "" && assigningPath.toLng != null ? Number(assigningPath.toLng) : null
+                }
+              };
+              try {
+                const res = await adminApi.assignVehicleTrip(assigningPath.vehicleId, payload);
+                const updatedRoute = res.data?.route;
+                if (updatedRoute) {
+                  setState((p) => ({
+                    ...p,
+                    routes: p.routes.some((r) => r.id === updatedRoute.id)
+                      ? p.routes.map((r) => (r.id === updatedRoute.id ? { ...r, ...updatedRoute } : r))
+                      : [...p.routes, updatedRoute]
+                  }));
+                }
+                if (onRefreshAdmin) await onRefreshAdmin();
+                setAssigningPath(null);
+                addToast(`Assigned path: ${payload.origin.name} → ${payload.destination.name}`, "success");
+              } catch (err) {
+                addToast(err.message || "Could not assign vehicle path.", "danger");
+              }
+            }}
+          >
+            <div className="grid-2">
+              <div className="field">
+                <label>Vehicle</label>
+                <select
+                  className="select"
+                  value={assigningPath.vehicleId}
+                  onChange={(e) => setAssigningPath((a) => ({ ...a, vehicleId: e.target.value }))}
+                  required
+                >
+                  <option value="">— Select Vehicle —</option>
+                  {state.vehicles.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.reg} · {v.type} ({v.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Route (optional — auto-creates if blank)</label>
+                <select
+                  className="select"
+                  value={assigningPath.routeId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const r = state.routes.find((x) => x.id === nextId);
+                    setAssigningPath((a) => ({
+                      ...a,
+                      routeId: nextId,
+                      driverId: r ? (r.driverId || "") : a.driverId,
+                      startScheduled: r ? String(r.startScheduled || "07:00").slice(0, 5) : a.startScheduled,
+                      fromName: r?.origin?.name || a.fromName,
+                      fromLat: r?.origin?.lat ?? a.fromLat,
+                      fromLng: r?.origin?.lng ?? a.fromLng,
+                      toName: r?.destination?.name || a.toName,
+                      toLat: r?.destination?.lat ?? a.toLat,
+                      toLng: r?.destination?.lng ?? a.toLng
+                    }));
+                  }}
+                >
+                  <option value="">+ Create new route for this path</option>
+                  {state.routes.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.ward})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label>Driver (optional)</label>
+                <select
+                  className="select"
+                  value={assigningPath.driverId}
+                  onChange={(e) => setAssigningPath((a) => ({ ...a, driverId: e.target.value }))}
+                >
+                  <option value="">— Keep / Unassigned —</option>
+                  {state.drivers.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Start Time</label>
+                <input
+                  type="time"
+                  className="input tabular"
+                  value={assigningPath.startScheduled}
+                  onChange={(e) => setAssigningPath((a) => ({ ...a, startScheduled: e.target.value }))}
+                  required
+                />
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label>From (Start Location)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Municipal Depot, Bhadravathi"
+                  value={assigningPath.fromName}
+                  onChange={(e) => setAssigningPath((a) => ({ ...a, fromName: e.target.value }))}
+                  required
+                />
+                {assigningPath.fromLat !== "" && assigningPath.fromLng !== "" && (
+                  <div className="help tabular" style={{ marginTop: 2 }}>
+                    Pin: {Number(assigningPath.fromLat).toFixed(4)}, {Number(assigningPath.fromLng).toFixed(4)}
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <label>To (Destination Location)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Ward 29 Jannapura Bus Stand"
+                  value={assigningPath.toName}
+                  onChange={(e) => setAssigningPath((a) => ({ ...a, toName: e.target.value }))}
+                  required
+                />
+                {assigningPath.toLat !== "" && assigningPath.toLng !== "" && (
+                  <div className="help tabular" style={{ marginTop: 2 }}>
+                    Pin: {Number(assigningPath.toLat).toFixed(4)}, {Number(assigningPath.toLng).toFixed(4)}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="field">
+              <div className="between" style={{ marginBottom: 4, flexWrap: "wrap", gap: 6 }}>
+                <label style={{ margin: 0 }}>Optional: Pin Exact Locations on Map</label>
+                <div className="map-layer-toggle">
+                  <button
+                    type="button"
+                    className={`map-layer-btn ${assigningPath.pickTarget === "from" ? "active" : ""}`}
+                    onClick={() => setAssigningPath((a) => ({ ...a, pickTarget: "from" }))}
+                  >
+                    Set From Pin
+                  </button>
+                  <button
+                    type="button"
+                    className={`map-layer-btn ${assigningPath.pickTarget === "to" ? "active" : ""}`}
+                    onClick={() => setAssigningPath((a) => ({ ...a, pickTarget: "to" }))}
+                  >
+                    Set To Pin
+                  </button>
+                </div>
+              </div>
+              <LocationPickerMap
+                height={200}
+                lat={assigningPath.pickTarget === "to" ? assigningPath.toLat : assigningPath.fromLat}
+                lng={assigningPath.pickTarget === "to" ? assigningPath.toLng : assigningPath.fromLng}
+                placeholder={assigningPath.pickTarget === "to" ? "Search destination (To)..." : "Search start location (From)..."}
+                onPickLocation={({ lat, lng, place }) => {
+                  const label = place?.name || place?.label || "";
+                  if (assigningPath.pickTarget === "to") {
+                    setAssigningPath((a) => ({
+                      ...a,
+                      toLat: String(lat),
+                      toLng: String(lng),
+                      toName: a.toName || label
+                    }));
+                  } else {
+                    setAssigningPath((a) => ({
+                      ...a,
+                      fromLat: String(lat),
+                      fromLng: String(lng),
+                      fromName: a.fromName || label
+                    }));
+                  }
+                }}
+              />
+            </div>
+
+            <button type="submit" className="btn btn-primary btn-lg">
+              Save From → To Assignment
+            </button>
           </form>
         </Modal>
       )}

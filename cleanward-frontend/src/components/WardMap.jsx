@@ -186,25 +186,94 @@ export default function WardMap({
     group.clearLayers();
     const bounds = [];
 
-    // Route polylines
+    // Route polylines + assigned From → To endpoint markers
+    const endpointKeys = [];
     visibleRoutes.forEach((route, rIdx) => {
       const stops = getRouteStops(state.areas, route.id);
-      if (stops.length < 2) return;
+      const hasOrigin =
+        route.origin &&
+        route.origin.lat != null &&
+        route.origin.lng != null &&
+        Number.isFinite(Number(route.origin.lat)) &&
+        Number.isFinite(Number(route.origin.lng));
+      const hasDest =
+        route.destination &&
+        route.destination.lat != null &&
+        route.destination.lng != null &&
+        Number.isFinite(Number(route.destination.lat)) &&
+        Number.isFinite(Number(route.destination.lng));
+
       const trip = state.trips[route.id];
       const palette = ["#059669", "#2563eb", "#d97706", "#7c3aed", "#db2777"];
       const color = palette[rIdx % palette.length];
-      const latlngs = stops.map((s) => [s.lat, s.lng]);
+      const latlngs = [
+        ...(hasOrigin ? [[Number(route.origin.lat), Number(route.origin.lng)]] : []),
+        ...stops.map((s) => [s.lat, s.lng]),
+        ...(hasDest ? [[Number(route.destination.lat), Number(route.destination.lng)]] : [])
+      ];
 
-      L.polyline(latlngs, {
-        color,
-        weight: 4,
-        opacity: 0.48,
-        dashArray: "8 8",
-        lineCap: "round",
-        lineJoin: "round"
-      }).addTo(group);
+      if (latlngs.length >= 2) {
+        L.polyline(latlngs, {
+          color,
+          weight: 4,
+          opacity: 0.55,
+          dashArray: "8 8",
+          lineCap: "round",
+          lineJoin: "round"
+        }).addTo(group);
+      }
 
-      if (trip?.active) {
+      if (hasOrigin) {
+        const oLat = Number(route.origin.lat);
+        const oLng = Number(route.origin.lng);
+        bounds.push([oLat, oLng]);
+        endpointKeys.push(`${route.id}:O:${oLat}:${oLng}`);
+        const originIcon = L.divIcon({
+          className: "cw-marker-wrap",
+          html: `<div style="background:#059669;color:#fff;font-size:10px;font-weight:800;padding:3px 7px;border-radius:999px;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.3);white-space:nowrap;">FROM</div>`,
+          iconSize: [48, 22],
+          iconAnchor: [24, 11]
+        });
+        L.marker([oLat, oLng], { icon: originIcon, zIndexOffset: 220 })
+          .bindPopup(`
+            <div class="cw-popup">
+              <div class="cw-popup-title" style="color:#059669;">Start (From): ${route.origin.name}</div>
+              <div class="cw-popup-sub">${route.name}</div>
+              <div class="cw-popup-sub tabular">${oLat.toFixed(5)}, ${oLng.toFixed(5)}</div>
+              <div class="cw-popup-links">
+                <a href="${mapsSearchUrl(oLat, oLng)}" target="_blank" rel="noopener noreferrer">View Pin ↗</a>
+              </div>
+            </div>
+          `)
+          .addTo(group);
+      }
+
+      if (hasDest) {
+        const dLat = Number(route.destination.lat);
+        const dLng = Number(route.destination.lng);
+        bounds.push([dLat, dLng]);
+        endpointKeys.push(`${route.id}:D:${dLat}:${dLng}`);
+        const destIcon = L.divIcon({
+          className: "cw-marker-wrap",
+          html: `<div style="background:#1d4ed8;color:#fff;font-size:10px;font-weight:800;padding:3px 8px;border-radius:999px;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.3);white-space:nowrap;">TO</div>`,
+          iconSize: [36, 22],
+          iconAnchor: [18, 11]
+        });
+        L.marker([dLat, dLng], { icon: destIcon, zIndexOffset: 220 })
+          .bindPopup(`
+            <div class="cw-popup">
+              <div class="cw-popup-title" style="color:#1d4ed8;">Destination (To): ${route.destination.name}</div>
+              <div class="cw-popup-sub">${route.name}</div>
+              <div class="cw-popup-sub tabular">${dLat.toFixed(5)}, ${dLng.toFixed(5)}</div>
+              <div class="cw-popup-links">
+                <a href="${mapsDirectionsUrl(dLat, dLng, hasOrigin ? { lat: Number(route.origin.lat), lng: Number(route.origin.lng) } : userLocation)}" target="_blank" rel="noopener noreferrer">Directions ↗</a>
+              </div>
+            </div>
+          `)
+          .addTo(group);
+      }
+
+      if (trip?.active && stops.length >= 2) {
         const truckPos = getTruckLatLng(state.areas, state.trips, route.id);
         if (truckPos) {
           const completedLatLngs = stops
@@ -359,8 +428,8 @@ export default function WardMap({
         .addTo(group);
     });
 
-    // Auto-fit whenever the set of stops changes OR a live truck first appears without stops
-    const stopsKey = `${stopsToShow.map((s) => `${s.id}:${s.lat}:${s.lng}`).join("|")}||${liveTruckKeys.join(",")}`;
+    // Auto-fit whenever the set of stops, From/To endpoints, or live truck changes
+    const stopsKey = `${stopsToShow.map((s) => `${s.id}:${s.lat}:${s.lng}`).join("|")}||${endpointKeys.join(",")}||${liveTruckKeys.join(",")}`;
     if (stopsKey !== lastStopsKeyRef.current) {
       lastStopsKeyRef.current = stopsKey;
       if (bounds.length > 0) {

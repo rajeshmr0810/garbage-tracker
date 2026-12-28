@@ -251,6 +251,12 @@ export const adminApi = {
       method: "DELETE",
       tokenRole: "admin"
     }),
+  assignVehicleTrip: (vehicleId, data) =>
+    apiFetch(`/admin/vehicles/${encodeURIComponent(vehicleId)}/assignment`, {
+      method: "PATCH",
+      body: data,
+      tokenRole: "admin"
+    }),
   getDrivers: () => apiFetch("/admin/drivers", { tokenRole: "admin" }),
   createDriver: (data) =>
     apiFetch("/admin/drivers", { method: "POST", body: data, tokenRole: "admin" }),

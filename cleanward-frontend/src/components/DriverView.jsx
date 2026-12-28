@@ -1300,6 +1300,23 @@ export default function DriverView({
                   )}
                   <h2 style={{ margin: "6px 0 2px", fontSize: 20 }}>{route.name}</h2>
                   <div className="help">{driver.name} ({driver.code}) · Vehicle <strong>{vehicle?.reg || "—"}</strong></div>
+                  {(route.origin?.name || route.destination?.name) && (
+                    <div className="row-wrap" style={{ gap: 8, marginTop: 6 }}>
+                      <span className="badge blue">
+                        From: {route.origin?.name || "Start"} → To: {route.destination?.name || "End"}
+                      </span>
+                      {route.origin?.lat != null && route.destination?.lat != null && (
+                        <a
+                          href={`https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(`${route.origin.lat},${route.origin.lng}`)}&destination=${encodeURIComponent(`${route.destination.lat},${route.destination.lng}`)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-secondary btn-sm"
+                        >
+                          Open Directions ↗
+                        </a>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <button className={`btn ${trip?.active ? "btn-danger-soft" : "btn-primary"} btn-lg`} onClick={toggleTrip}>
                   {trip?.active ? "Stop Trip" : "Start Trip"}

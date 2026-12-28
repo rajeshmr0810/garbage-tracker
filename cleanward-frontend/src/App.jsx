@@ -426,6 +426,16 @@ export default function App() {
       }));
     });
 
+    sock.on("route:updated", (updatedRoute) => {
+      if (!updatedRoute?.id) return;
+      setState((prev) => ({
+        ...prev,
+        routes: prev.routes.some((r) => r.id === updatedRoute.id)
+          ? prev.routes.map((r) => (r.id === updatedRoute.id ? { ...r, ...updatedRoute } : r))
+          : [...prev.routes, updatedRoute]
+      }));
+    });
+
     sock.on("stop:updated", (payload) => {
       if (!payload?.routeId || !payload?.areaId || !payload?.stopState) return;
       setState((prev) => {

@@ -645,6 +645,29 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   assert.equal(admOpt.status, 200);
   assert.ok(admOpt.json.data.orderedStops.length >= 2);
 
+  // 9e. Admin Vehicle From → To assignment
+  const badAssign = await api(`/admin/vehicles/${v1.json.data.id}/assignment`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ origin: { name: "Depot" } })
+  });
+  assert.equal(badAssign.status, 400);
+
+  const okAssign = await api(`/admin/vehicles/${v1.json.data.id}/assignment`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({
+      routeId: route.json.data.id,
+      origin: { name: "Municipal Depot", lat: 12.9281, lng: 77.5801 },
+      destination: { name: "Central Dump Yard", lat: 12.9365, lng: 77.5902 },
+      startScheduled: "07:15"
+    })
+  });
+  assert.equal(okAssign.status, 200);
+  assert.equal(okAssign.json.data.route.origin.name, "Municipal Depot");
+  assert.equal(okAssign.json.data.route.destination.name, "Central Dump Yard");
+  assert.equal(okAssign.json.data.vehicle.assignedRouteId, route.json.data.id);
+
   // 10. Clean delete CRUD check + verify deleted driver JWT is immediately revoked
   const delRoute2 = await api(`/admin/routes/${route2.json.data.id}`, { method: "DELETE", token: wardToken });
   assert.equal(delRoute2.status, 200);

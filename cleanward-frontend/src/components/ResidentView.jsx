@@ -760,6 +760,11 @@ export default function ResidentView({
                         </span>
                       </div>
                       <div className="help" style={{ marginTop: 4 }}>{hierarchy || r.ward || "Area not specified"}</div>
+                      {(r.origin?.name || r.destination?.name) && (
+                        <div className="help" style={{ marginTop: 4, fontWeight: 700, color: "var(--primary)" }}>
+                          Path: {r.origin?.name || "Start"} → {r.destination?.name || "End"}
+                        </div>
+                      )}
                       <div className="help tabular" style={{ marginTop: 6 }}>
                         Start: <strong>{r.startScheduled || "—"}</strong>
                         {veh ? <> · Vehicle: <strong>{veh.reg}</strong></> : null}

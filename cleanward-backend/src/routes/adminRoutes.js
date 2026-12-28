@@ -32,6 +32,33 @@ import { emitEvent } from "../realtime/socket.js";
 
 const router = Router();
 
+function sanitizeEndpoint(raw) {
+  if (raw == null || raw === "") return null;
+  if (typeof raw === "string") {
+    const name = optionalString(raw, 180);
+    return name ? { name, lat: null, lng: null } : null;
+  }
+  if (typeof raw === "object") {
+    const name = optionalString(raw.name, 180);
+    const hasLat = raw.lat !== undefined && raw.lat !== null && String(raw.lat).trim() !== "";
+    const hasLng = raw.lng !== undefined && raw.lng !== null && String(raw.lng).trim() !== "";
+    if (!name && !(hasLat && hasLng)) return null;
+    let lat = null;
+    let lng = null;
+    if (hasLat && hasLng) {
+      const coords = validateLatLng(raw.lat, raw.lng);
+      lat = Number(coords.lat.toFixed(6));
+      lng = Number(coords.lng.toFixed(6));
+    }
+    return {
+      name: name || (lat != null && lng != null ? `${lat.toFixed(4)}, ${lng.toFixed(4)}` : ""),
+      lat,
+      lng
+    };
+  }
+  return null;
+}
+
 // All admin routes require Ward Admin or Senior Officer JWT
 router.use(...requireAdmin);
 
@@ -386,6 +413,130 @@ router.delete(
   })
 );
 
+// Assign Vehicle From → To Path (links vehicle to route and sets origin/destination)
+router.patch(
+  "/vehicles/:id/assignment",
+  asyncHandler(async (req, res) => {
+    const origin = sanitizeEndpoint(req.body?.origin ?? req.body?.from);
+    const destination = sanitizeEndpoint(req.body?.destination ?? req.body?.to);
+    if (!origin?.name || !destination?.name) {
+      throw new AppError(400, "Both 'From' (origin) and 'To' (destination) locations are required.", "VALIDATION_ERROR");
+    }
+
+    const requestedRouteId = optionalString(req.body?.routeId, 40) || null;
+    const requestedDriverId = req.body?.driverId !== undefined ? optionalString(req.body?.driverId, 40) || null : undefined;
+    const startScheduled = req.body?.startScheduled ? validateTimeHHMM(req.body.startScheduled) : undefined;
+    const routeNameInput = optionalString(req.body?.routeName, 140);
+    const wardInput = optionalString(req.body?.ward, 160);
+
+    const { vehicle, route, auditEntry } = store.mutate((state) => {
+      const veh = state.vehicles.find((v) => v.id === req.params.id);
+      if (!veh) throw new AppError(404, "Vehicle not found.", "NOT_FOUND");
+
+      let targetRoute = requestedRouteId
+        ? state.routes.find((r) => r.id === requestedRouteId)
+        : state.routes.find((r) => r.id === veh.assignedRouteId || r.vehicleId === veh.id);
+
+      if (requestedRouteId && !targetRoute) {
+        throw new AppError(404, "Selected route not found.", "NOT_FOUND");
+      }
+
+      if (!targetRoute) {
+        const rId = `r${Date.now()}`;
+        targetRoute = {
+          id: rId,
+          name: routeNameInput || `${veh.reg} · ${origin.name} → ${destination.name}`.slice(0, 140),
+          ward: wardInput || origin.name.slice(0, 160),
+          stateName: "",
+          district: "",
+          taluk: "",
+          wardNumber: "",
+          locality: "",
+          vehicleId: veh.id,
+          driverId: null,
+          startScheduled: startScheduled || "07:00",
+          origin,
+          destination
+        };
+        state.routes.push(targetRoute);
+        state.trips[rId] = {
+          active: false,
+          startedAt: null,
+          endedAt: null,
+          lastUpdated: null,
+          progress: 0,
+          delayMinutes: 0,
+          delayReason: "",
+          avgMinPerStop: 15,
+          locationSharing: true,
+          lastLat: null,
+          lastLng: null,
+          stopStatuses: {}
+        };
+      } else {
+        targetRoute.origin = origin;
+        targetRoute.destination = destination;
+        if (startScheduled) targetRoute.startScheduled = startScheduled;
+        if (routeNameInput) targetRoute.name = routeNameInput;
+        if (wardInput) targetRoute.ward = wardInput;
+      }
+
+      // Sync vehicle ↔ route cleanly (avoid double-booking)
+      if (veh.assignedRouteId && veh.assignedRouteId !== targetRoute.id) {
+        const oldVehRoute = state.routes.find((r) => r.id === veh.assignedRouteId);
+        if (oldVehRoute && oldVehRoute.vehicleId === veh.id) oldVehRoute.vehicleId = null;
+      }
+      if (targetRoute.vehicleId && targetRoute.vehicleId !== veh.id) {
+        const prevVeh = state.vehicles.find((v) => v.id === targetRoute.vehicleId);
+        if (prevVeh && prevVeh.assignedRouteId === targetRoute.id) prevVeh.assignedRouteId = null;
+      }
+      veh.assignedRouteId = targetRoute.id;
+      if (veh.status === "standby") veh.status = "active";
+      targetRoute.vehicleId = veh.id;
+
+      // Sync driver if specified
+      if (requestedDriverId !== undefined) {
+        if (requestedDriverId && !state.drivers.some((d) => d.id === requestedDriverId)) {
+          throw new AppError(404, "Selected driver not found.", "NOT_FOUND");
+        }
+        if (targetRoute.driverId && targetRoute.driverId !== requestedDriverId) {
+          const oldD = state.drivers.find((d) => d.id === targetRoute.driverId);
+          if (oldD && oldD.routeId === targetRoute.id) oldD.routeId = null;
+        }
+        targetRoute.driverId = requestedDriverId;
+        if (requestedDriverId) {
+          const newD = state.drivers.find((d) => d.id === requestedDriverId);
+          if (newD) {
+            if (newD.routeId && newD.routeId !== targetRoute.id) {
+              const otherR = state.routes.find((r) => r.id === newD.routeId);
+              if (otherR && otherR.driverId === newD.id) otherR.driverId = null;
+            }
+            newD.routeId = targetRoute.id;
+            newD.vehicleId = veh.id;
+          }
+        }
+      } else if (targetRoute.driverId) {
+        const drv = state.drivers.find((d) => d.id === targetRoute.driverId);
+        if (drv) drv.vehicleId = veh.id;
+      }
+
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Route",
+        target: `${veh.reg} · ${targetRoute.name}`,
+        detail: `Assigned path: ${origin.name} → ${destination.name}`
+      });
+      return { vehicle: veh, route: targetRoute, auditEntry: audit };
+    });
+
+    await delCachePrefix("cw:routes:");
+    emitEvent("route:updated", route, ["admin", `route:${route.id}`, ...(route.ward ? [`ward:${route.ward}`] : [])]);
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    res.json({ ok: true, data: { vehicle, route } });
+  })
+);
+
 // ── Drivers CRUD ──────────────────────────────────────────
 router.get(
   "/drivers",
@@ -687,7 +838,9 @@ router.post(
         locality: optionalString(req.body?.locality, 100),
         vehicleId,
         driverId,
-        startScheduled
+        startScheduled,
+        origin: sanitizeEndpoint(req.body?.origin),
+        destination: sanitizeEndpoint(req.body?.destination)
       };
       state.routes.push(newRoute);
 
@@ -791,6 +944,8 @@ router.patch(
       if (req.body?.name != null) target.name = requireString(req.body.name, "Route name", { min: 2, max: 140 });
       if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 160 });
       if (req.body?.startScheduled != null) target.startScheduled = validateTimeHHMM(req.body.startScheduled);
+      if (req.body?.origin !== undefined) target.origin = sanitizeEndpoint(req.body.origin);
+      if (req.body?.destination !== undefined) target.destination = sanitizeEndpoint(req.body.destination);
 
       if (req.body?.vehicleId !== undefined) {
         const vId = optionalString(req.body.vehicleId, 40) || null;
@@ -847,6 +1002,7 @@ router.patch(
       return { route: target, auditEntry: audit };
     });
 
+    emitEvent("route:updated", route, ["admin", `route:${route.id}`, ...(route.ward ? [`ward:${route.ward}`] : [])]);
     emitEvent("audit:entry", auditEntry, ["admin"]);
     await delCachePrefix("cw:routes:");
     res.json({ ok: true, data: route });
