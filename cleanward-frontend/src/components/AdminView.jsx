@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertIcon, ChartIcon, ClipboardIcon, DownloadIcon, EditIcon, LockIcon, LogoutIcon,
   MegaphoneIcon, PlusIcon, SettingsIcon, ShieldIcon, SwapIcon, ThumbDownIcon,
@@ -6,17 +6,22 @@ import {
 } from "./Icons.jsx";
 import Modal from "./Modal.jsx";
 import WardMap from "./WardMap.jsx";
+import LocationPickerMap from "./LocationPickerMap.jsx";
+import IndiaLocationSelector from "./IndiaLocationSelector.jsx";
+import { formatHierarchyWard } from "../data/indiaLocations.js";
 import {
   appendAudit, defaultWeek, fmtAgo, fmtClock, fmtClockSec,
   getAdminRoleLabel, getComplaintSla, getRouteStops, isTripStale,
   sortComplaintsBySla, todayISO
 } from "../data/seedData.js";
-import { adminApi, authApi, clearToken, getToken, setToken } from "../lib/api.js";
+import { adminApi, aiApi, authApi, clearToken, getToken, setToken } from "../lib/api.js";
+import { t } from "../data/i18n.js";
 
 export default function AdminView({
   state,
   setState,
   nowMs,
+  lang = "en",
   onRefresh,
   backendConnected,
   onRefreshAdmin,
@@ -34,6 +39,9 @@ export default function AdminView({
   const [resetBusy, setResetBusy] = useState(false);
   const [complaintFilter, setComplaintFilter] = useState("All");
   const [auditFilter, setAuditFilter] = useState("All");
+  const [driverSearch, setDriverSearch] = useState("");
+  const [driverWardFilter, setDriverWardFilter] = useState("All");
+  const [viewingDriver, setViewingDriver] = useState(null);
   const [managingComplaint, setManagingComplaint] = useState(null);
   const [editingArea, setEditingArea] = useState(null);
   const [editingDriver, setEditingDriver] = useState(null);
@@ -50,19 +58,86 @@ export default function AdminView({
 
   const [newArea, setNewArea] = useState({
     ward: "",
+    stateName: "",
+    district: "",
+    taluk: "",
+    wardNumber: "",
+    locality: "",
     name: "",
     street: "",
     routeId: "",
     scheduledTime: "07:30",
     geofenceRadius: 100,
     households: 150,
-    lat: "12.9301",
-    lng: "77.5855"
+    lat: "",
+    lng: ""
   });
+  const [areaMapFocus, setAreaMapFocus] = useState(null);
+  const [routeMapFocus, setRouteMapFocus] = useState(null);
   const [newVeh, setNewVeh] = useState({ reg: "", type: "Auto Tipper (1.5T)", status: "standby", fuel: 100 });
-  const [newDriver, setNewDriver] = useState({ code: "", name: "", phone: "", pin: "", vehicleId: "", routeId: "" });
-  const [newRoute, setNewRoute] = useState({ name: "", ward: "", startScheduled: "07:00", vehicleId: "", newVehicleReg: "", driverId: "" });
+  const [newDriver, setNewDriver] = useState({
+    code: "",
+    name: "",
+    phone: "",
+    pin: "",
+    areaFilter: "",
+    vehicleMode: "existing",
+    vehicleId: "",
+    newVehicleReg: "",
+    newVehicleType: "Auto Tipper (1.5T)",
+    newVehicleFuel: 100,
+    routeMode: "existing",
+    routeId: "",
+    newRouteName: "",
+    newRouteWard: "",
+    newRouteStart: "07:00",
+    stateName: "",
+    district: "",
+    taluk: "",
+    wardNumber: "",
+    locality: ""
+  });
+  const [newRoute, setNewRoute] = useState({
+    name: "",
+    ward: "",
+    stateName: "",
+    district: "",
+    taluk: "",
+    wardNumber: "",
+    locality: "",
+    startScheduled: "07:00",
+    vehicleId: "",
+    newVehicleReg: "",
+    driverId: "",
+    stops: []
+  });
+  const [addStopAfterRoute, setAddStopAfterRoute] = useState(true);
   const [newNotice, setNewNotice] = useState({ type: "delay", ward: "All Wards", title: "", message: "" });
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileForm, setProfileForm] = useState({ name: "", email: "", phone: "", currentPassword: "", newPassword: "" });
+  const [bulkPickups, setBulkPickups] = useState([]);
+  const [greenLog, setGreenLog] = useState([]);
+  const [awardForm, setAwardForm] = useState({ phone: "", points: 25, sourceType: "cleanliness_drive", note: "" });
+  const [aiInsights, setAiInsights] = useState(null);
+  const [aiBusy, setAiBusy] = useState(false);
+
+  const loadAiInsights = async () => {
+    if (!backendConnected || !getToken("admin")) return;
+    try {
+      const res = await aiApi.adminInsights();
+      setAiInsights(res.data || null);
+    } catch {
+      // silent
+    }
+  };
+
+  useEffect(() => {
+    if (!backendConnected || !state.session.adminEmail || !getToken("admin")) return;
+    adminApi.getBulkPickups().then((r) => setBulkPickups(r.data || [])).catch(() => {});
+    adminApi.getGreenPoints().then((r) => setGreenLog(r.data || [])).catch(() => {});
+    loadAiInsights();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendConnected, state.session.adminEmail, state.adminTab]);
 
   const signInAccount = async (acctEmail, acctPassword) => {
     if (!backendConnected) {
@@ -350,12 +425,57 @@ export default function AdminView({
 
   const isSenior = state.session.adminRole === "senior_officer";
   const roleLabel = getAdminRoleLabel(state.session.adminRole);
-  const wardOptions = ["All Wards", ...Array.from(new Set(state.areas.map((a) => a.ward)))];
+  const wardOptions = [
+    "All Wards",
+    ...Array.from(
+      new Set([
+        ...state.areas.map((a) => a.ward),
+        ...state.routes.map((r) => r.ward)
+      ].filter(Boolean))
+    )
+  ];
 
   const overdueComplaints = state.complaints.filter((c) => getComplaintSla(c, nowMs).overdue);
   const openComplaints = state.complaints.filter((c) => c.status === "Open").length;
   const openAlerts = state.vehicleIssues.filter((v) => v.status === "Open").length;
   const mismatches = (state.pickupConfirmations || []).filter((pc) => pc.mismatch);
+
+  const driverSearchHaystack = (d) => {
+    const r = state.routes.find((x) => x.id === d.routeId);
+    const v = state.vehicles.find((x) => x.id === d.vehicleId);
+    return [
+      d.name,
+      d.code,
+      d.phone,
+      v?.reg,
+      v?.type,
+      r?.name,
+      r?.ward,
+      r?.stateName,
+      r?.district,
+      r?.taluk,
+      r?.wardNumber,
+      r?.locality
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+  };
+
+  const filteredDriversList = state.drivers.filter((d) => {
+    const q = driverSearch.trim().toLowerCase();
+    if (driverWardFilter !== "All") {
+      const r = state.routes.find((x) => x.id === d.routeId);
+      const wardLabel = r?.ward || "";
+      if (wardLabel !== driverWardFilter) return false;
+    }
+    if (q && !driverSearchHaystack(d).includes(q)) return false;
+    return true;
+  });
+
+  const driverWardOptions = Array.from(
+    new Set(state.routes.map((r) => r.ward).filter(Boolean))
+  ).sort();
 
   const navItems = [
     { id: "monitor", label: "Live Monitor", icon: <TruckIcon /> },
@@ -490,7 +610,7 @@ export default function AdminView({
       ["ComplaintID", "Area", "Date", "IssueType", "Status", "SLA", "Escalated", "AssignedTo"],
       ...sortComplaintsBySla(state.complaints, nowMs).map((c) => [
         c.id,
-        state.areas.find((a) => a.id === c.areaId)?.name || "",
+        state.areas.find((a) => a.id === c.areaId)?.name || c.areaName || c.ward || "",
         c.date,
         c.issueType,
         c.status,
@@ -584,11 +704,33 @@ export default function AdminView({
         <button
           className="admin-nav-btn"
           onClick={() => {
-            const alt = ADMIN_ACCOUNTS.find((a) => a.role !== state.session.adminRole) || ADMIN_ACCOUNTS[0];
-            signInAccount(alt);
+            clearToken("admin");
+            setAuthMode("login");
+            setEmail("");
+            setPassword("");
+            setState((p) => ({
+              ...p,
+              session: { ...p.session, adminEmail: null, adminName: null, adminRole: null, adminWard: null }
+            }));
+            addToast("Signed out — sign in with another Admin account.", "success");
           }}
         >
-          <span className="admin-nav-left"><SwapIcon /><span>Switch Role</span></span>
+          <span className="admin-nav-left"><SwapIcon /><span>Switch Account</span></span>
+        </button>
+        <button
+          className="admin-nav-btn"
+          onClick={() => {
+            setProfileForm({
+              name: state.session.adminName || "",
+              email: state.session.adminEmail || "",
+              phone: "",
+              currentPassword: "",
+              newPassword: ""
+            });
+            setShowProfileModal(true);
+          }}
+        >
+          <span className="admin-nav-left"><EditIcon /><span>{t(lang, "editProfile")}</span></span>
         </button>
         <button
           className="admin-nav-btn"
@@ -607,12 +749,204 @@ export default function AdminView({
       <div className="stack">
         {state.adminTab === "monitor" && (
           <>
+            <div className="card compact">
+              <div className="row-wrap" style={{ gap: 10 }}>
+                <div style={{ flex: "1 1 280px", position: "relative" }}>
+                  <input
+                    type="search"
+                    className="input"
+                    placeholder="Quick search driver by name, code, phone, vehicle no., route, district, taluk or ward…"
+                    value={driverSearch}
+                    onChange={(e) => setDriverSearch(e.target.value)}
+                  />
+                  {driverSearch.trim().length > 0 && (
+                    <div className="picker-results" style={{ zIndex: 40 }}>
+                      {filteredDriversList.length === 0 ? (
+                        <div className="picker-result-item" style={{ cursor: "default" }}>
+                          <span>No matching drivers for “{driverSearch}”</span>
+                        </div>
+                      ) : (
+                        filteredDriversList.slice(0, 8).map((d) => {
+                          const r = state.routes.find((x) => x.id === d.routeId);
+                          const v = state.vehicles.find((x) => x.id === d.vehicleId);
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              className="picker-result-item"
+                              onClick={() => setViewingDriver(d)}
+                            >
+                              <strong>{d.name} · {d.code} · {d.phone}</strong>
+                              <span>
+                                {v?.reg || "No vehicle"} · {r ? `${r.name} (${r.ward})` : "Unassigned route"}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setState((p) => ({ ...p, adminTab: "drivers" }))}
+                >
+                  All Drivers ({state.drivers.length})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setShowDriverModal(true)}
+                >
+                  <PlusIcon /> Add Driver
+                </button>
+              </div>
+            </div>
+
             <div className="grid-4">
-              <div className="kpi"><div className="kpi-label">Active Trips</div><div className="kpi-val tabular">{activeTrips} / {state.routes.length}</div><div className="kpi-foot"><span className="badge green">Live 30s polling</span></div></div>
+              <div className="kpi"><div className="kpi-label">Active Trips</div><div className="kpi-val tabular">{activeTrips} / {state.routes.length}</div><div className="kpi-foot"><span className="badge green">Continuous live GPS</span></div></div>
               <div className="kpi"><div className="kpi-label">Stops Cleared</div><div className="kpi-val tabular">{completedStops} / {state.areas.length}</div><div className="kpi-foot">{Math.round((completedStops / Math.max(1, state.areas.length)) * 100)}% complete</div></div>
               <div className="kpi"><div className="kpi-label">Open / Overdue SLA</div><div className="kpi-val tabular" style={{ color: overdueComplaints.length > 0 ? "var(--danger)" : activeComplaints > 0 ? "var(--amber)" : "var(--live)" }}>{activeComplaints} <span style={{ fontSize: 15, fontWeight: 700 }}>({overdueComplaints.length} overdue)</span></div><div className="kpi-foot">Target: 85% closed in 48h</div></div>
               <div className="kpi"><div className="kpi-label">Delayed / Stale Alerts</div><div className="kpi-val tabular" style={{ color: delayedStops + staleRoutes.length > 0 ? "var(--danger)" : "var(--live)" }}>{delayedStops + staleRoutes.length}</div><div className="kpi-foot">{staleRoutes.length} stale · {delayedStops} delayed</div></div>
             </div>
+
+            {backendConnected && aiInsights && (
+              <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                <div className="between" style={{ flexWrap: "wrap", gap: 10 }}>
+                  <div className="row-wrap" style={{ gap: 8 }}>
+                    <strong style={{ fontSize: 14.5 }}>✨ AI Command Center</strong>
+                    <span
+                      className={`badge tabular ${
+                        aiInsights.healthScore >= 85
+                          ? "green"
+                          : aiInsights.healthScore >= 60
+                          ? "amber"
+                          : "red"
+                      }`}
+                    >
+                      Health {aiInsights.healthScore}/100 · {aiInsights.healthLabel}
+                    </span>
+                  </div>
+                  <div className="row-wrap" style={{ gap: 10 }}>
+                    <label className="switch green" title="Automatically assign new complaints to the best matching driver">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(aiInsights.autoAssignEnabled)}
+                        onChange={async (e) => {
+                          const enabled = e.target.checked;
+                          try {
+                            await aiApi.setAutoAssignSetting(enabled);
+                            setAiInsights((prev) => (prev ? { ...prev, autoAssignEnabled: enabled } : prev));
+                            addToast(`AI complaint auto-assign turned ${enabled ? "ON" : "OFF"}.`, "success");
+                          } catch (err) {
+                            addToast(err.message || "Could not update AI setting.", "danger");
+                          }
+                        }}
+                      />
+                      <span className="switch-track" />
+                      <span style={{ fontSize: 12.5 }}>Auto-Assign Complaints</span>
+                    </label>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={loadAiInsights}>
+                      Scan Again
+                    </button>
+                  </div>
+                </div>
+                <p className="help" style={{ margin: "6px 0 8px" }}>{aiInsights.summary}</p>
+                {aiInsights.anomalies?.length > 0 && (
+                  <div className="row-wrap" style={{ gap: 6, marginBottom: 8 }}>
+                    {aiInsights.anomalies.map((an) => (
+                      <span key={an.id} className={`badge ${an.severity === "high" ? "red" : "amber"}`} title={an.detail}>
+                        {an.title}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {aiInsights.recommendations?.length > 0 && (
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    {aiInsights.recommendations.map((rec, idx) => (
+                      <button
+                        key={`${rec.action}-${idx}`}
+                        type="button"
+                        disabled={aiBusy}
+                        className={`btn btn-sm ${
+                          rec.tone === "danger"
+                            ? "btn-danger-soft"
+                            : rec.tone === "amber"
+                            ? "btn-amber"
+                            : rec.tone === "primary"
+                            ? "btn-primary"
+                            : "btn-secondary"
+                        }`}
+                        onClick={async () => {
+                          if (rec.action === "auto_assign_complaints") {
+                            setAiBusy(true);
+                            try {
+                              const res = await aiApi.autoAssignComplaints();
+                              if (onRefreshAdmin) await onRefreshAdmin();
+                              await loadAiInsights();
+                              addToast(
+                                res.data?.assignedCount
+                                  ? `AI auto-assigned ${res.data.assignedCount} complaint(s)!`
+                                  : "No unassigned open complaints found.",
+                                "success"
+                              );
+                            } catch (err) {
+                              addToast(err.message || "Auto-assign failed.", "danger");
+                            } finally {
+                              setAiBusy(false);
+                            }
+                          } else if (rec.action === "escalate_overdue") {
+                            setComplaintFilter("Overdue");
+                            setState((p) => ({ ...p, adminTab: "complaints" }));
+                          } else if (rec.action === "draft_delay_notice") {
+                            setAiBusy(true);
+                            try {
+                              const res = await aiApi.draftNotice({
+                                type: "delay",
+                                ward: rec.ward || "All Wards",
+                                routeId: rec.routeId || ""
+                              });
+                              setNewNotice({
+                                type: "delay",
+                                ward: rec.ward || "All Wards",
+                                title: res.data?.title || "",
+                                message: res.data?.message || ""
+                              });
+                              setShowNoticeModal(true);
+                              addToast("AI drafted a delay notice — review & publish!", "success");
+                            } catch (err) {
+                              addToast(err.message || "Draft failed.", "danger");
+                            } finally {
+                              setAiBusy(false);
+                            }
+                          } else if (rec.action === "optimize_route" && rec.routeId) {
+                            setAiBusy(true);
+                            try {
+                              const res = await aiApi.optimizeRoute(rec.routeId);
+                              if (onRefreshAdmin) await onRefreshAdmin();
+                              await loadAiInsights();
+                              addToast(
+                                res.data?.changed
+                                  ? `Optimized ${res.data.routeName} — saved ~${res.data.savedKm} km (~${res.data.savedMinutes} min)!`
+                                  : `${res.data.routeName} is already optimal.`,
+                                "success"
+                              );
+                            } catch (err) {
+                              addToast(err.message || "Optimization failed.", "danger");
+                            } finally {
+                              setAiBusy(false);
+                            }
+                          }
+                        }}
+                      >
+                        ✨ {rec.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {mismatches.length > 0 && (
               <div className="notice alert">
@@ -674,7 +1008,33 @@ export default function AdminView({
             <div className="grid-asymmetric">
               <WardMap state={state} showOverflow showGeofences sizeClass="tall" title="All Wards — Fleet, Geofences & Overflow Reports" nowMs={nowMs} onRefresh={onRefresh} />
               <div className="card">
-                <div className="card-header"><div><h3 className="card-title">Live Trip Status</h3><p className="card-sub">Monitor late routes & reassign backups</p></div></div>
+                <div className="card-header">
+                  <div>
+                    <h3 className="card-title">Live Trip Status</h3>
+                    <p className="card-sub">Monitor late routes, add new routes & assign backups</p>
+                  </div>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setShowRouteModal(true)}
+                    >
+                      <PlusIcon /> Add Route
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={state.routes.length === 0}
+                      onClick={() => {
+                        const first = state.routes[0];
+                        setNewArea((a) => ({ ...a, ward: first?.ward || a.ward, routeId: first?.id || a.routeId }));
+                        setShowAreaModal(true);
+                      }}
+                    >
+                      <PlusIcon /> Add Stop
+                    </button>
+                  </div>
+                </div>
                 <div className="stack-sm">
                   {state.routes.map((r) => {
                     const t = state.trips[r.id];
@@ -713,6 +1073,31 @@ export default function AdminView({
                   <p className="card-sub">Overdue 48h items are automatically sorted first. {!isSenior && "Senior Officer role can escalate overdue tickets."}</p>
                 </div>
                 <div className="row-wrap">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={aiBusy || !backendConnected}
+                    onClick={async () => {
+                      setAiBusy(true);
+                      try {
+                        const res = await aiApi.autoAssignComplaints();
+                        if (onRefreshAdmin) await onRefreshAdmin();
+                        await loadAiInsights();
+                        addToast(
+                          res.data?.assignedCount
+                            ? `AI auto-assigned ${res.data.assignedCount} open complaint(s)!`
+                            : "All open complaints are already assigned.",
+                          "success"
+                        );
+                      } catch (err) {
+                        addToast(err.message || "AI auto-assign failed.", "danger");
+                      } finally {
+                        setAiBusy(false);
+                      }
+                    }}
+                  >
+                    ✨ AI Auto-Assign All
+                  </button>
                   {["All", "Overdue", "Open", "Assigned", "Resolved", "Rejected"].map((f) => (
                     <button key={f} className={`chip-toggle ${complaintFilter === f ? "on" : ""}`} onClick={() => setComplaintFilter(f)}>{f}</button>
                   ))}
@@ -722,14 +1107,26 @@ export default function AdminView({
                 <table>
                   <thead><tr><th>ID / Area</th><th>Issue</th><th>SLA Timer</th><th>Status</th><th>Assigned / Note</th><th>Action</th></tr></thead>
                   <tbody>
-                    {filteredComplaints.map((c) => {
+                    {filteredComplaints.length === 0 ? (
+                      <tr><td colSpan={6} className="help" style={{ textAlign: "center", padding: 18 }}>No complaints match "{complaintFilter}".</td></tr>
+                    ) : filteredComplaints.map((c) => {
                       const sla = getComplaintSla(c, nowMs);
                       return (
                         <tr key={c.id} className={sla.overdue ? "sla-overdue-row" : ""}>
                           <td>
                             <strong className="tabular">{c.id}</strong>
-                            <div className="help">{state.areas.find((a) => a.id === c.areaId)?.name || ""}</div>
-                            {c.escalated && <span className="badge red" style={{ fontSize: 10, padding: "1px 6px", marginTop: 4 }}>Escalated</span>}
+                            <div className="help">{state.areas.find((a) => a.id === c.areaId)?.name || c.areaName || c.ward || ""}</div>
+                            <div className="row-wrap" style={{ gap: 4, marginTop: 4 }}>
+                              {c.escalated && <span className="badge red" style={{ fontSize: 10, padding: "1px 6px" }}>Escalated</span>}
+                              {c.aiTriage?.priority && (
+                                <span className={`badge ${c.aiTriage.priority === "High" ? "red" : c.aiTriage.priority === "Medium" ? "amber" : "gray"}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+                                  AI: {c.aiTriage.priority}
+                                </span>
+                              )}
+                              {c.aiTriage?.autoAssigned && (
+                                <span className="badge green" style={{ fontSize: 10, padding: "1px 6px" }}>Auto</span>
+                              )}
+                            </div>
                           </td>
                           <td style={{ maxWidth: 230 }}>
                             <strong>{c.issueType}</strong>
@@ -776,12 +1173,28 @@ export default function AdminView({
                 <table>
                   <thead><tr><th>ID</th><th>Category / Area</th><th>Severity</th><th>GPS</th><th>Status</th><th>Update</th></tr></thead>
                   <tbody>
-                    {state.overflowReports.map((r) => (
+                    {state.overflowReports.length === 0 ? (
+                      <tr><td colSpan={6} className="help" style={{ textAlign: "center", padding: 18 }}>No overflow reports yet.</td></tr>
+                    ) : state.overflowReports.map((r) => (
                       <tr key={r.id}>
                         <td className="tabular"><strong>{r.id}</strong></td>
-                        <td><strong>{r.category}</strong><div className="help">{state.areas.find((a) => a.id === r.areaId)?.name || ""} · {r.description}</div></td>
+                        <td>
+                          <strong>{r.category}</strong>
+                          <div className="help">{state.areas.find((a) => a.id === r.areaId)?.name || ""} · {r.description}</div>
+                          {r.aiTriage?.status && (
+                            <span className={`badge ${r.aiTriage.status === "ai_flagged" || r.aiTriage.status === "detected" ? "amber" : r.aiTriage.status === "ai_checked" ? "green" : "gray"}`} style={{ fontSize: 10, marginTop: 4 }}>
+                              {r.aiTriage.status === "ai_flagged" || r.aiTriage.status === "detected"
+                                ? "AI Flagged"
+                                : r.aiTriage.status === "ai_checked"
+                                ? "AI Checked"
+                                : "Manual Review"}
+                            </span>
+                          )}
+                        </td>
                         <td><span className={`badge ${r.severity === "High" ? "red" : "amber"}`}>{r.severity}</span></td>
-                        <td className="help tabular">{r.lat.toFixed(4)}, {r.lng.toFixed(4)}</td>
+                        <td className="help tabular">
+                          {Number.isFinite(Number(r.lat)) ? Number(r.lat).toFixed(4) : "—"}, {Number.isFinite(Number(r.lng)) ? Number(r.lng).toFixed(4) : "—"}
+                        </td>
                         <td><span className={`badge ${r.status === "Resolved" ? "green" : "blue"}`}>{r.status}</span></td>
                         <td>
                           <select
@@ -797,7 +1210,15 @@ export default function AdminView({
                                     ...p,
                                     overflowReports: p.overflowReports.map((x) => (x.id === r.id ? res.data : x))
                                   }));
-                                  addToast(`${r.id} marked ${status}.`, "success");
+                                  addToast(
+                                    res.rewarded
+                                      ? `${r.id} marked ${status} (+25 Green Points awarded!).`
+                                      : `${r.id} marked ${status}.`,
+                                    "success"
+                                  );
+                                  if (res.rewarded) {
+                                    adminApi.getGreenPoints().then((g) => setGreenLog(g.data || [])).catch(() => {});
+                                  }
                                 } catch (err) {
                                   addToast(err.message || "Update failed.", "danger");
                                 }
@@ -823,6 +1244,53 @@ export default function AdminView({
                   </tbody>
                 </table>
               </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">Bulk Waste Pickup Bookings</h3>
+                  <p className="card-sub">Manage furniture, appliance, e-waste, and debris collection requests.</p>
+                </div>
+              </div>
+              {bulkPickups.length === 0 ? (
+                <div className="empty"><p>No bulk pickup bookings yet.</p></div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>ID</th><th>Item / Area</th><th>Preferred Date</th><th>Status</th><th>Update</th></tr></thead>
+                    <tbody>
+                      {bulkPickups.map((b) => (
+                        <tr key={b.id}>
+                          <td className="tabular"><strong>{b.id}</strong><div className="help">{fmtAgo(b.createdAt, nowMs)}</div></td>
+                          <td><strong>{b.itemType}</strong><div className="help">{state.areas.find((a) => a.id === b.areaId)?.name || b.areaId} · {b.description}</div></td>
+                          <td className="tabular">{b.preferredDate}</td>
+                          <td><span className={`badge ${b.status === "Completed" ? "green" : b.status === "Scheduled" ? "blue" : b.status === "Rejected" ? "red" : "amber"}`}>{b.status}</span></td>
+                          <td>
+                            <select
+                              className="select"
+                              style={{ minHeight: 32, padding: "4px 8px", fontSize: 12.5 }}
+                              value={b.status}
+                              onChange={async (e) => {
+                                const status = e.target.value;
+                                try {
+                                  const res = await adminApi.updateBulkPickup(b.id, { status });
+                                  setBulkPickups((prev) => prev.map((x) => (x.id === b.id ? res.data : x)));
+                                  addToast(`Bulk pickup ${b.id} marked ${status}.`, "success");
+                                } catch (err) {
+                                  addToast(err.message || "Update failed.", "danger");
+                                }
+                              }}
+                            >
+                              {["Open", "Scheduled", "Completed", "Rejected"].map((st) => <option key={st}>{st}</option>)}
+                            </select>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </>
         )}
@@ -1001,6 +1469,33 @@ export default function AdminView({
                           >
                             <PlusIcon /> Add Stop
                           </button>
+                          {routeStops.length >= 2 && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={aiBusy || !backendConnected}
+                              onClick={async () => {
+                                setAiBusy(true);
+                                try {
+                                  const res = await aiApi.optimizeRoute(r.id);
+                                  if (onRefreshAdmin) await onRefreshAdmin();
+                                  await loadAiInsights();
+                                  addToast(
+                                    res.data?.changed
+                                      ? `✨ Optimized! Saved ~${res.data.savedKm} km (~${res.data.savedMinutes} min).`
+                                      : "Route stop order is already optimal!",
+                                    "success"
+                                  );
+                                } catch (err) {
+                                  addToast(err.message || "Optimization failed.", "danger");
+                                } finally {
+                                  setAiBusy(false);
+                                }
+                              }}
+                            >
+                              ✨ AI Optimize
+                            </button>
+                          )}
                           <button className="btn btn-secondary btn-sm" onClick={() => openBackup(r.id)} disabled={state.vehicles.length < 2}>
                             <SwapIcon /> Backup Swap
                           </button>
@@ -1049,7 +1544,9 @@ export default function AdminView({
                 <table>
                   <thead><tr><th>Report</th><th>Vehicle</th><th>Severity</th><th>Status</th><th>Action</th></tr></thead>
                   <tbody>
-                    {state.vehicleIssues.map((vi) => (
+                    {state.vehicleIssues.length === 0 ? (
+                      <tr><td colSpan={5} className="help" style={{ textAlign: "center", padding: 18 }}>No vehicle health alerts reported.</td></tr>
+                    ) : state.vehicleIssues.map((vi) => (
                       <tr key={vi.id}>
                         <td><strong>{vi.id}</strong><div className="help">{vi.category}</div></td>
                         <td>{state.vehicles.find((v) => v.id === vi.vehicleId)?.reg || "—"}<div className="help">{vi.description}</div></td>
@@ -1108,12 +1605,52 @@ export default function AdminView({
             <div className="card-header">
               <div>
                 <h3 className="card-title">Drivers Management</h3>
-                <p className="card-sub">Add new drivers, reset PINs, and assign routes or vehicles.</p>
+                <p className="card-sub">Search drivers by name, code, phone, vehicle number, route, district, taluk, or ward.</p>
               </div>
               <button className="btn btn-primary btn-sm" onClick={() => setShowDriverModal(true)}>
                 <PlusIcon /> Add New Driver
               </button>
             </div>
+            {state.drivers.length > 0 && (
+              <div className="row-wrap" style={{ marginBottom: 14, gap: 8 }}>
+                <input
+                  type="search"
+                  className="input"
+                  style={{ flex: "1 1 260px" }}
+                  placeholder="Search name, code (DRV-...), phone, vehicle no., route, district, taluk, ward…"
+                  value={driverSearch}
+                  onChange={(e) => setDriverSearch(e.target.value)}
+                />
+                {driverWardOptions.length > 0 && (
+                  <select
+                    className="select"
+                    style={{ width: "auto", minWidth: 180 }}
+                    value={driverWardFilter}
+                    onChange={(e) => setDriverWardFilter(e.target.value)}
+                  >
+                    <option value="All">All Areas / Wards</option>
+                    {driverWardOptions.map((w) => (
+                      <option key={w} value={w}>{w}</option>
+                    ))}
+                  </select>
+                )}
+                {(driverSearch || driverWardFilter !== "All") && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setDriverSearch("");
+                      setDriverWardFilter("All");
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+                <span className="badge gray tabular">
+                  {filteredDriversList.length} / {state.drivers.length}
+                </span>
+              </div>
+            )}
             {state.drivers.length === 0 ? (
               <div className="empty">
                 <h4>No drivers added yet</h4>
@@ -1122,55 +1659,81 @@ export default function AdminView({
                   <PlusIcon /> Add New Driver
                 </button>
               </div>
+            ) : filteredDriversList.length === 0 ? (
+              <div className="empty">
+                <h4>No drivers match your search</h4>
+                <p>Try another name, phone number, vehicle registration, taluk, or ward.</p>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setDriverSearch("");
+                    setDriverWardFilter("All");
+                  }}
+                >
+                  Clear Search
+                </button>
+              </div>
             ) : (
               <div className="table-wrap">
                 <table>
                   <thead><tr><th>Driver</th><th>Phone</th><th>Login Code</th><th>Assigned Route / Vehicle</th><th>Actions</th></tr></thead>
                   <tbody>
-                    {state.drivers.map((d) => (
-                      <tr key={d.id}>
-                        <td><strong>{d.name}</strong></td>
-                        <td className="tabular">{d.phone}</td>
-                        <td className="tabular"><strong>{d.code}</strong></td>
-                        <td className="help">
-                          <div>{state.routes.find((r) => r.id === d.routeId)?.name || "Unassigned route"}</div>
-                          <div>{state.vehicles.find((v) => v.id === d.vehicleId)?.reg || "No vehicle"}</div>
-                        </td>
-                        <td>
-                          <div className="row-wrap" style={{ gap: 6 }}>
-                            <button
-                              className="btn btn-secondary btn-sm"
-                              onClick={() =>
-                                setEditingDriver({
-                                  ...d,
-                                  pin: "",
-                                  vehicleId: d.vehicleId || "",
-                                  routeId: d.routeId || ""
-                                })
-                              }
-                            >
-                              <EditIcon /> Edit / PIN
-                            </button>
-                            <button
-                              className="btn btn-danger-soft btn-sm"
-                              onClick={async () => {
-                                if (!window.confirm(`Delete driver ${d.name} (${d.code})?`)) return;
-                                try {
-                                  await adminApi.deleteDriver(d.id);
-                                  setState((p) => ({ ...p, drivers: p.drivers.filter((x) => x.id !== d.id) }));
-                                  if (onRefreshAdmin) onRefreshAdmin();
-                                  addToast("Driver deleted.", "success");
-                                } catch (err) {
-                                  addToast(err.message || "Could not delete driver.", "danger");
+                    {filteredDriversList.map((d) => {
+                      const r = state.routes.find((x) => x.id === d.routeId);
+                      const v = state.vehicles.find((x) => x.id === d.vehicleId);
+                      return (
+                        <tr key={d.id}>
+                          <td><strong>{d.name}</strong></td>
+                          <td className="tabular">{d.phone}</td>
+                          <td className="tabular"><strong>{d.code}</strong></td>
+                          <td className="help">
+                            <div><strong>{r?.name || "Unassigned route"}</strong></div>
+                            {r?.ward && <div>{r.ward}</div>}
+                            <div>{v ? `${v.reg} (${v.type})` : "No vehicle"}</div>
+                          </td>
+                          <td>
+                            <div className="row-wrap" style={{ gap: 6 }}>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => setViewingDriver(d)}
+                              >
+                                Details
+                              </button>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() =>
+                                  setEditingDriver({
+                                    ...d,
+                                    pin: "",
+                                    vehicleId: d.vehicleId || "",
+                                    routeId: d.routeId || ""
+                                  })
                                 }
-                              }}
-                            >
-                              <TrashIcon />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              >
+                                <EditIcon /> Edit / PIN
+                              </button>
+                              <button
+                                className="btn btn-danger-soft btn-sm"
+                                onClick={async () => {
+                                  if (!window.confirm(`Delete driver ${d.name} (${d.code})?`)) return;
+                                  try {
+                                    await adminApi.deleteDriver(d.id);
+                                    setState((p) => ({ ...p, drivers: p.drivers.filter((x) => x.id !== d.id) }));
+                                    if (onRefreshAdmin) onRefreshAdmin();
+                                    addToast("Driver deleted.", "success");
+                                  } catch (err) {
+                                    addToast(err.message || "Could not delete driver.", "danger");
+                                  }
+                                }}
+                              >
+                                <TrashIcon />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1209,7 +1772,7 @@ export default function AdminView({
                             <td className="tabular">{r.startScheduled}</td>
                             <td>
                               <div className="row-wrap" style={{ gap: 4 }}>
-                                <button className="btn btn-secondary btn-sm" onClick={() => setEditingRoute({ ...r, vehicleId: r.vehicleId || "", driverId: r.driverId || "" })}><EditIcon /></button>
+                                <button className="btn btn-secondary btn-sm" onClick={() => setEditingRoute({ ...r, vehicleId: r.vehicleId || "", newVehicleReg: "", driverId: r.driverId || "" })}><EditIcon /></button>
                                 <button
                                   className="btn btn-danger-soft btn-sm"
                                   onClick={async () => {
@@ -1305,59 +1868,77 @@ export default function AdminView({
                 {state.drivers.length === 0 ? (
                   <div className="empty"><p>No drivers added yet.</p></div>
                 ) : (
-                  <div className="table-wrap">
-                    <table>
-                      <thead><tr><th>Driver</th><th>Code</th><th>Assigned</th><th>Actions</th></tr></thead>
-                      <tbody>
-                        {state.drivers.map((d) => (
-                          <tr key={d.id}>
-                            <td>
-                              <strong>{d.name}</strong>
-                              <div className="help tabular">{d.phone}</div>
-                            </td>
-                            <td className="tabular"><strong>{d.code}</strong></td>
-                            <td className="help">
-                              {state.routes.find((r) => r.id === d.routeId)?.name || "Unassigned"}
-                              <div>{state.vehicles.find((v) => v.id === d.vehicleId)?.reg || ""}</div>
-                            </td>
-                            <td>
-                              <div className="row-wrap" style={{ gap: 4 }}>
-                                <button
-                                  className="btn btn-secondary btn-sm"
-                                  onClick={() =>
-                                    setEditingDriver({
-                                      ...d,
-                                      pin: "",
-                                      vehicleId: d.vehicleId || "",
-                                      routeId: d.routeId || ""
-                                    })
-                                  }
-                                >
-                                  <EditIcon />
-                                </button>
-                                <button
-                                  className="btn btn-danger-soft btn-sm"
-                                  onClick={async () => {
-                                    if (!window.confirm(`Delete driver ${d.name} (${d.code})?`)) return;
-                                    try {
-                                      await adminApi.deleteDriver(d.id);
-                                      setState((p) => ({ ...p, drivers: p.drivers.filter((x) => x.id !== d.id) }));
-                                      if (onRefreshAdmin) onRefreshAdmin();
-                                      addToast("Driver deleted.", "success");
-                                    } catch (err) {
-                                      addToast(err.message || "Could not delete driver.", "danger");
+                  <>
+                    <div className="row-wrap" style={{ marginBottom: 10, gap: 6 }}>
+                      <input
+                        type="search"
+                        className="input"
+                        style={{ flex: 1, minHeight: 34, padding: "5px 10px", fontSize: 13 }}
+                        placeholder="Search driver, code, phone, vehicle, ward…"
+                        value={driverSearch}
+                        onChange={(e) => setDriverSearch(e.target.value)}
+                      />
+                      {driverSearch && (
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDriverSearch("")}>Clear</button>
+                      )}
+                    </div>
+                    <div className="table-wrap">
+                      <table>
+                        <thead><tr><th>Driver</th><th>Code</th><th>Assigned</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {filteredDriversList.length === 0 ? (
+                            <tr><td colSpan={4} className="help" style={{ textAlign: "center", padding: 14 }}>No matching drivers.</td></tr>
+                          ) : filteredDriversList.map((d) => (
+                            <tr key={d.id}>
+                              <td>
+                                <strong>{d.name}</strong>
+                                <div className="help tabular">{d.phone}</div>
+                              </td>
+                              <td className="tabular"><strong>{d.code}</strong></td>
+                              <td className="help">
+                                {state.routes.find((r) => r.id === d.routeId)?.name || "Unassigned"}
+                                <div>{state.vehicles.find((v) => v.id === d.vehicleId)?.reg || ""}</div>
+                              </td>
+                              <td>
+                                <div className="row-wrap" style={{ gap: 4 }}>
+                                  <button className="btn btn-secondary btn-sm" onClick={() => setViewingDriver(d)}>View</button>
+                                  <button
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() =>
+                                      setEditingDriver({
+                                        ...d,
+                                        pin: "",
+                                        vehicleId: d.vehicleId || "",
+                                        routeId: d.routeId || ""
+                                      })
                                     }
-                                  }}
-                                >
-                                  <TrashIcon />
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                                  >
+                                    <EditIcon />
+                                  </button>
+                                  <button
+                                    className="btn btn-danger-soft btn-sm"
+                                    onClick={async () => {
+                                      if (!window.confirm(`Delete driver ${d.name} (${d.code})?`)) return;
+                                      try {
+                                        await adminApi.deleteDriver(d.id);
+                                        setState((p) => ({ ...p, drivers: p.drivers.filter((x) => x.id !== d.id) }));
+                                        if (onRefreshAdmin) onRefreshAdmin();
+                                        addToast("Driver deleted.", "success");
+                                      } catch (err) {
+                                        addToast(err.message || "Could not delete driver.", "danger");
+                                      }
+                                    }}
+                                  >
+                                    <TrashIcon />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
 
@@ -1533,9 +2114,24 @@ export default function AdminView({
 
         {state.adminTab === "analytics" && (
           <>
-            <div className="between" style={{ flexWrap: "wrap" }}>
+            <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
               <div><h2 style={{ margin: 0, fontSize: 20 }}>Analytics Dashboard</h2><div className="help">Ward service performance & SLA metrics</div></div>
-              <button className="btn btn-secondary btn-sm" onClick={exportCsv}><DownloadIcon /> Export Ward CSV</button>
+              <div className="row-wrap" style={{ gap: 8 }}>
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={async () => {
+                    try {
+                      await adminApi.downloadMonthlyReportCsv(`cleanward-monthly-ward-report-${todayISO()}.csv`);
+                      addToast("Downloaded Monthly Ward Report CSV!", "success");
+                    } catch (err) {
+                      addToast(err.message || "Failed to export monthly report.", "danger");
+                    }
+                  }}
+                >
+                  <DownloadIcon /> {t(lang, "monthlyReport")}
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={exportCsv}><DownloadIcon /> Export Ward CSV</button>
+              </div>
             </div>
             <div className="grid-3">
               <div className="kpi"><div className="kpi-label">Pickups on Scheduled Day</div><div className="kpi-val tabular" style={{ color: "var(--primary)" }}>91.2%</div><div className="progress-row" style={{ marginTop: 8 }}><div className="progress-track"><div className="progress-fill" style={{ width: "91.2%" }} /></div><div className="help">Target: ≥ 90% ✓</div></div></div>
@@ -1558,12 +2154,28 @@ export default function AdminView({
               <div className="card">
                 <h3 className="card-title">Repeat Missed Areas</h3>
                 <div className="stack-sm" style={{ marginTop: 12 }}>
-                  {[{ area: "Tilak Nagar Market", ward: "Ward 14", count: 4 }, { area: "Bugle Rock Enclave", ward: "Ward 15", count: 3 }, { area: "Byrasandra Tank Rd", ward: "Ward 14", count: 2 }, { area: "Jayanagar East Block 3", ward: "Ward 14", count: 1 }].map((m) => (
-                    <div key={m.area} className="progress-row">
-                      <div className="between"><span style={{ fontSize: 13.5, fontWeight: 600 }}>{m.area} <span className="help">({m.ward})</span></span><span className={`badge ${m.count >= 3 ? "red" : "amber"} tabular`}>{m.count} missed</span></div>
-                      <div className="progress-track"><div className={`progress-fill ${m.count >= 3 ? "red" : "amber"}`} style={{ width: `${Math.min(100, m.count * 24)}%` }} /></div>
-                    </div>
-                  ))}
+                  {(() => {
+                    const counts = {};
+                    state.complaints
+                      .filter((c) => /missed/i.test(c.issueType || c.category || c.subject || ""))
+                      .forEach((c) => {
+                        const area = state.areas.find((a) => a.id === c.areaId);
+                        const key = area?.name || c.areaName || c.ward || "Unknown Area";
+                        const ward = area?.ward || c.ward || "—";
+                        if (!counts[key]) counts[key] = { area: key, ward, count: 0 };
+                        counts[key].count += 1;
+                      });
+                    const list = Object.values(counts).sort((a, b) => b.count - a.count).slice(0, 5);
+                    if (!list.length) {
+                      return <div className="help">No missed pickup reports recorded yet.</div>;
+                    }
+                    return list.map((m) => (
+                      <div key={m.area} className="progress-row">
+                        <div className="between"><span style={{ fontSize: 13.5, fontWeight: 600 }}>{m.area} <span className="help">({m.ward})</span></span><span className={`badge ${m.count >= 3 ? "red" : "amber"} tabular`}>{m.count} missed</span></div>
+                        <div className="progress-track"><div className={`progress-fill ${m.count >= 3 ? "red" : "amber"}`} style={{ width: `${Math.min(100, m.count * 24)}%` }} /></div>
+                      </div>
+                    ));
+                  })()}
                 </div>
               </div>
             </div>
@@ -1581,7 +2193,9 @@ export default function AdminView({
                 <table>
                   <thead><tr><th>Check ID</th><th>Area</th><th>Driver Status</th><th>Resident Answer</th><th>Result</th></tr></thead>
                   <tbody>
-                    {(state.pickupConfirmations || []).map((pc) => (
+                    {(state.pickupConfirmations || []).length === 0 ? (
+                      <tr><td colSpan={5} className="help" style={{ textAlign: "center", padding: 18 }}>No resident pickup confirmations yet.</td></tr>
+                    ) : (state.pickupConfirmations || []).map((pc) => (
                       <tr key={pc.id} className={pc.mismatch ? "sla-overdue-row" : ""}>
                         <td className="tabular"><strong>{pc.id}</strong><div className="help">{fmtAgo(pc.createdAt, nowMs)}</div></td>
                         <td>{state.areas.find((a) => a.id === pc.areaId)?.name || pc.areaId}</td>
@@ -1601,18 +2215,74 @@ export default function AdminView({
                 <table>
                   <thead><tr><th>Driver</th><th>On-Time %</th><th>Avg Stop Time</th><th>Trips</th><th>Rating</th></tr></thead>
                   <tbody>
-                    {state.drivers.map((d) => (
+                    {state.drivers.length === 0 ? (
+                      <tr><td colSpan={5} className="help" style={{ textAlign: "center", padding: 18 }}>No drivers registered yet.</td></tr>
+                    ) : state.drivers.map((d) => (
                       <tr key={d.id}>
                         <td><strong>{d.name}</strong><div className="help">{d.code}</div></td>
                         <td><span className={`badge ${d.onTimePct >= 90 ? "green" : "amber"} tabular`}>{d.onTimePct}%</span></td>
                         <td className="tabular">{d.avgStopMin} min</td>
                         <td className="tabular">{d.tripsThisWeek}</td>
-                        <td className="tabular" style={{ color: "#d97706", fontWeight: 700 }}>★ {d.rating}</td>
+                        <td className="tabular" style={{ color: "#d97706", fontWeight: 700 }}>{d.rating ? `★ ${d.rating}` : "—"}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">{t(lang, "greenPoints")} Rewards</h3>
+                  <p className="card-sub">Auto-awards +25 pts on verified overflow reports. Award bonus points manually below.</p>
+                </div>
+                <span className="badge green tabular">{greenLog.length} awards</span>
+              </div>
+              <form
+                className="grid-4"
+                style={{ gap: 10, alignItems: "end", marginBottom: 14 }}
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    const res = await adminApi.awardGreenPoints({
+                      phone: awardForm.phone.trim(),
+                      points: Number(awardForm.points),
+                      sourceType: awardForm.sourceType,
+                      note: awardForm.note.trim() || "Awarded by Ward Admin"
+                    });
+                    setGreenLog((prev) => [res.data, ...prev]);
+                    setAwardForm({ phone: "", points: 25, sourceType: "cleanliness_drive", note: "" });
+                    addToast(`Awarded +${res.data.points} Green Points!`, "success");
+                  } catch (err) {
+                    addToast(err.message || "Could not award points.", "danger");
+                  }
+                }}
+              >
+                <div className="field">
+                  <label>Resident Phone</label>
+                  <input type="tel" maxLength={10} className="input tabular" placeholder="10-digit phone" value={awardForm.phone} onChange={(e) => setAwardForm((f) => ({ ...f, phone: e.target.value }))} required />
+                </div>
+                <div className="field">
+                  <label>Points (1–500)</label>
+                  <input type="number" min={1} max={500} className="input tabular" value={awardForm.points} onChange={(e) => setAwardForm((f) => ({ ...f, points: e.target.value }))} required />
+                </div>
+                <div className="field">
+                  <label>Reason / Note</label>
+                  <input className="input" placeholder="e.g. Cleanliness drive" value={awardForm.note} onChange={(e) => setAwardForm((f) => ({ ...f, note: e.target.value }))} />
+                </div>
+                <button type="submit" className="btn btn-primary">Award Points</button>
+              </form>
+              {greenLog.length > 0 && (
+                <div className="stack-sm">
+                  {greenLog.slice(0, 6).map((g) => (
+                    <div key={g.id} className="between" style={{ padding: "6px 10px", borderRadius: 8, background: "var(--surface-muted)" }}>
+                      <span><strong>****{String(g.phone || "").slice(-4)}</strong> · {g.note}</span>
+                      <span className="badge green tabular">+{g.points} pts</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </>
         )}
@@ -1627,7 +2297,7 @@ export default function AdminView({
               <button className="btn btn-secondary btn-sm" onClick={exportAuditCsv}><DownloadIcon /> Export Audit CSV</button>
             </div>
             <div className="row-wrap" style={{ marginBottom: 12 }}>
-              {["All", "Schedule", "Route", "Complaint", "Notice", "Vehicle", "Auth"].map((cat) => (
+              {["All", "Schedule", "Route", "Driver", "Complaint", "Overflow", "BulkPickup", "Notice", "Vehicle", "Sync", "Rewards", "Auth"].map((cat) => (
                 <button key={cat} className={`chip-toggle ${auditFilter === cat ? "on" : ""}`} onClick={() => setAuditFilter(cat)}>
                   {cat}
                 </button>
@@ -1637,7 +2307,9 @@ export default function AdminView({
               <table>
                 <thead><tr><th>Time</th><th>Actor / Role</th><th>Category</th><th>Target</th><th>Detail</th></tr></thead>
                 <tbody>
-                  {filteredAudit.map((entry) => (
+                  {filteredAudit.length === 0 ? (
+                    <tr><td colSpan={5} className="help" style={{ textAlign: "center", padding: 18 }}>No audit entries found.</td></tr>
+                  ) : filteredAudit.map((entry) => (
                     <tr key={entry.id}>
                       <td className="tabular"><strong>{fmtClockSec(entry.at)}</strong><div className="help">{fmtAgo(entry.at, nowMs)}</div></td>
                       <td>
@@ -1659,19 +2331,138 @@ export default function AdminView({
 
       </div>
 
+      {viewingDriver && (() => {
+        const d = state.drivers.find((x) => x.id === viewingDriver.id) || viewingDriver;
+        const r = state.routes.find((x) => x.id === d.routeId) || null;
+        const v = state.vehicles.find((x) => x.id === d.vehicleId) || null;
+        const tr = r ? state.trips[r.id] : null;
+        const stale = tr ? isTripStale(tr, nowMs) : false;
+        const stopCount = r ? state.areas.filter((a) => a.routeId === r.id).length : 0;
+        const hierarchy = [r?.stateName, r?.district, r?.taluk, r?.wardNumber, r?.locality]
+          .filter(Boolean)
+          .join(" › ");
+
+        return (
+          <Modal
+            title={`Driver Details · ${d.name}`}
+            onClose={() => setViewingDriver(null)}
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setViewingDriver(null);
+                    setEditingDriver({
+                      ...d,
+                      pin: "",
+                      vehicleId: d.vehicleId || "",
+                      routeId: d.routeId || ""
+                    });
+                  }}
+                >
+                  <EditIcon /> Edit / Reset PIN
+                </button>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => setViewingDriver(null)}>
+                  Done
+                </button>
+              </>
+            }
+          >
+            <div className="stack-sm">
+              <div className="grid-2">
+                <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                  <div className="help">Employee Code</div>
+                  <div style={{ fontWeight: 800, fontSize: 16 }} className="tabular">{d.code}</div>
+                </div>
+                <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                  <div className="help">Phone</div>
+                  <div style={{ fontWeight: 800, fontSize: 16 }} className="tabular">
+                    <a href={`tel:${d.phone}`}>{d.phone}</a>
+                  </div>
+                </div>
+              </div>
+
+              <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                <div className="between">
+                  <span className="help">Assigned Vehicle</span>
+                  {v && (
+                    <span className={`badge ${v.status === "active" ? "green" : v.status === "breakdown" ? "red" : "blue"}`}>
+                      {v.status}
+                    </span>
+                  )}
+                </div>
+                {v ? (
+                  <div style={{ marginTop: 4 }}>
+                    <strong className="tabular">{v.reg}</strong> · {v.type} · Fuel <strong className="tabular">{v.fuel ?? 0}%</strong>
+                  </div>
+                ) : (
+                  <div className="help" style={{ marginTop: 4 }}>No vehicle assigned yet.</div>
+                )}
+              </div>
+
+              <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                <div className="between">
+                  <span className="help">Assigned Route & Area</span>
+                  {tr && (
+                    <span className={`badge ${!tr.active ? "gray" : stale ? "red" : "green"}`}>
+                      {!tr.active ? "Idle" : stale ? "GPS Stale" : "Live Trip"}
+                    </span>
+                  )}
+                </div>
+                {r ? (
+                  <div style={{ marginTop: 4 }}>
+                    <div><strong>{r.name}</strong> · Starts <span className="tabular">{r.startScheduled}</span> ({stopCount} stops)</div>
+                    <div className="help" style={{ marginTop: 3 }}>{hierarchy || r.ward}</div>
+                    {tr?.delayMinutes > 0 && (
+                      <div className="help" style={{ color: "var(--amber)", marginTop: 3 }}>
+                        Delay: +{tr.delayMinutes}m {tr.delayReason ? `· ${tr.delayReason}` : ""}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="help" style={{ marginTop: 4 }}>No route assigned yet.</div>
+                )}
+              </div>
+
+              <div className="grid-3">
+                <div className="card compact" style={{ textAlign: "center" }}>
+                  <div className="help">On-Time</div>
+                  <div style={{ fontWeight: 800, fontSize: 18 }} className="tabular">{d.onTimePct ?? 100}%</div>
+                </div>
+                <div className="card compact" style={{ textAlign: "center" }}>
+                  <div className="help">Trips / wk</div>
+                  <div style={{ fontWeight: 800, fontSize: 18 }} className="tabular">{d.tripsThisWeek ?? 0}</div>
+                </div>
+                <div className="card compact" style={{ textAlign: "center" }}>
+                  <div className="help">Rating</div>
+                  <div style={{ fontWeight: 800, fontSize: 18, color: "#d97706" }} className="tabular">
+                    {d.rating ? `★ ${d.rating}` : "—"}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+
       {managingComplaint && (
         <Modal title={`Manage ${managingComplaint.id}`} onClose={() => setManagingComplaint(null)}>
           <form
             className="stack-sm"
             onSubmit={async (e) => {
               e.preventDefault();
+              if (managingComplaint.status === "Rejected" && !String(managingComplaint.rejectReason || "").trim()) {
+                addToast("Please enter a rejection reason when rejecting a complaint.", "warning");
+                return;
+              }
               if (backendConnected && getToken("admin")) {
                 try {
                   const res = await adminApi.updateComplaint(managingComplaint.id, {
                     status: managingComplaint.status,
-                    assignedTo: managingComplaint.assignedTo,
-                    adminNote: managingComplaint.adminNote,
-                    rejectReason: managingComplaint.status === "Rejected" ? managingComplaint.rejectReason : ""
+                    assignedTo: managingComplaint.assignedTo || "",
+                    adminNote: managingComplaint.adminNote || "",
+                    rejectReason: managingComplaint.status === "Rejected" ? (managingComplaint.rejectReason || "") : ""
                   });
                   setState((p) => ({
                     ...p,
@@ -1688,7 +2479,14 @@ export default function AdminView({
                 ...p,
                 complaints: p.complaints.map((c) =>
                   c.id === managingComplaint.id
-                    ? { ...c, ...managingComplaint, rejectReason: managingComplaint.status === "Rejected" ? managingComplaint.rejectReason : "", updatedAt: Date.now() }
+                    ? {
+                        ...c,
+                        ...managingComplaint,
+                        assignedTo: managingComplaint.assignedTo || "",
+                        adminNote: managingComplaint.adminNote || "",
+                        rejectReason: managingComplaint.status === "Rejected" ? (managingComplaint.rejectReason || "") : "",
+                        updatedAt: Date.now()
+                      }
                     : c
                 ),
                 auditLog: appendAudit(p, {
@@ -1701,6 +2499,15 @@ export default function AdminView({
               setManagingComplaint(null);
             }}
           >
+            <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+              <div className="row-wrap" style={{ marginBottom: 4 }}>
+                <span className="badge gray">{managingComplaint.issueType}</span>
+                <span className="help">{state.areas.find((a) => a.id === managingComplaint.areaId)?.name || managingComplaint.areaName || managingComplaint.ward || ""}</span>
+                {managingComplaint.phone && <span className="badge blue tabular">{managingComplaint.phone}</span>}
+              </div>
+              <p style={{ margin: "4px 0 0", fontSize: 13.5 }}>{managingComplaint.description}</p>
+              {managingComplaint.photo && <img src={managingComplaint.photo} className="thumb-lg" style={{ marginTop: 8 }} alt="Complaint" />}
+            </div>
             <div className="field">
               <label>Status</label>
               <select className="select" value={managingComplaint.status} onChange={(e) => setManagingComplaint((m) => ({ ...m, status: e.target.value }))}>
@@ -1708,8 +2515,19 @@ export default function AdminView({
               </select>
             </div>
             <div className="field">
-              <label>Assign Driver / Vehicle</label>
-              <select className="select" value={managingComplaint.assignedTo} onChange={(e) => setManagingComplaint((m) => ({ ...m, assignedTo: e.target.value }))}>
+              <label>Assign Driver / Vehicle (no OTP required)</label>
+              <select
+                className="select"
+                value={managingComplaint.assignedTo || ""}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setManagingComplaint((m) => ({
+                    ...m,
+                    assignedTo: val,
+                    status: val && m.status === "Open" ? "Assigned" : m.status
+                  }));
+                }}
+              >
                 <option value="">— Unassigned —</option>
                 {state.drivers.map((d) => {
                   const lbl = `${d.name} (${state.vehicles.find((v) => v.id === d.vehicleId)?.reg || "Standby"})`;
@@ -1717,8 +2535,42 @@ export default function AdminView({
                 })}
               </select>
             </div>
-            <div className="field"><label>Resolution Note</label><textarea className="textarea" value={managingComplaint.adminNote} onChange={(e) => setManagingComplaint((m) => ({ ...m, adminNote: e.target.value }))} /></div>
-            <div className="field"><label>Rejection Reason (if Rejected)</label><input className="input" value={managingComplaint.rejectReason} onChange={(e) => setManagingComplaint((m) => ({ ...m, rejectReason: e.target.value }))} /></div>
+            <div className="field">
+              <div className="between" style={{ marginBottom: 4 }}>
+                <label style={{ margin: 0 }}>Resolution Note</label>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={aiBusy || !backendConnected}
+                  onClick={async () => {
+                    setAiBusy(true);
+                    try {
+                      const res = await aiApi.draftComplaintReply({
+                        complaintId: managingComplaint.id,
+                        status: managingComplaint.status,
+                        assignedTo: managingComplaint.assignedTo || ""
+                      });
+                      if (res.data?.note) {
+                        if (managingComplaint.status === "Rejected") {
+                          setManagingComplaint((m) => ({ ...m, rejectReason: res.data.note }));
+                        } else {
+                          setManagingComplaint((m) => ({ ...m, adminNote: res.data.note }));
+                        }
+                        addToast(`AI drafted note (${res.data.engine === "gemini" ? "Gemini" : "built-in"}).`, "success");
+                      }
+                    } catch (err) {
+                      addToast(err.message || "Could not draft reply.", "warning");
+                    } finally {
+                      setAiBusy(false);
+                    }
+                  }}
+                >
+                  {aiBusy ? "Drafting…" : "✨ AI Draft Reply"}
+                </button>
+              </div>
+              <textarea className="textarea" value={managingComplaint.adminNote || ""} onChange={(e) => setManagingComplaint((m) => ({ ...m, adminNote: e.target.value }))} />
+            </div>
+            <div className="field"><label>Rejection Reason (if Rejected)</label><input className="input" value={managingComplaint.rejectReason || ""} onChange={(e) => setManagingComplaint((m) => ({ ...m, rejectReason: e.target.value }))} /></div>
             <button type="submit" className="btn btn-primary btn-lg">Save Update</button>
           </form>
         </Modal>
@@ -1731,6 +2583,10 @@ export default function AdminView({
             onSubmit={async (e) => {
               e.preventDefault();
               const radius = Math.max(40, Math.min(300, Number(editingArea.geofenceRadius) || 100));
+              if (String(editingArea.lat ?? "").trim() === "" || String(editingArea.lng ?? "").trim() === "" || !Number.isFinite(Number(editingArea.lat)) || !Number.isFinite(Number(editingArea.lng))) {
+                addToast("Pick a valid location on the map or enter Latitude & Longitude.", "warning");
+                return;
+              }
               const payload = {
                 ward: editingArea.ward.trim(),
                 name: editingArea.name.trim(),
@@ -1763,8 +2619,23 @@ export default function AdminView({
             <div className="field"><label>Locality Name</label><input className="input" value={editingArea.name} onChange={(e) => setEditingArea((a) => ({ ...a, name: e.target.value }))} required /></div>
             <div className="field"><label>Street</label><input className="input" value={editingArea.street} onChange={(e) => setEditingArea((a) => ({ ...a, street: e.target.value }))} required /></div>
             <div className="grid-2">
-              <div className="field"><label>Scheduled Time (24h)</label><input className="input tabular" value={editingArea.scheduledTime} onChange={(e) => setEditingArea((a) => ({ ...a, scheduledTime: e.target.value }))} required /></div>
+              <div className="field"><label>Scheduled Time</label><input type="time" className="input tabular" value={String(editingArea.scheduledTime || "07:30").slice(0, 5)} onChange={(e) => setEditingArea((a) => ({ ...a, scheduledTime: e.target.value }))} required /></div>
               <div className="field"><label>Geofence Radius (m)</label><input type="number" min={40} max={300} className="input tabular" value={editingArea.geofenceRadius || 100} onChange={(e) => setEditingArea((a) => ({ ...a, geofenceRadius: e.target.value }))} required /></div>
+            </div>
+            <div className="field">
+              <label>Location on Map (search any city/street, click or drag pin)</label>
+              <LocationPickerMap
+                lat={editingArea.lat}
+                lng={editingArea.lng}
+                onPickLocation={({ lat, lng, place }) =>
+                  setEditingArea((a) => ({
+                    ...a,
+                    lat: String(lat),
+                    lng: String(lng),
+                    ...(place?.street && !a.street ? { street: place.street } : {})
+                  }))
+                }
+              />
             </div>
             <div className="grid-2">
               <div className="field"><label>Latitude</label><input type="number" step="any" className="input tabular" value={editingArea.lat} onChange={(e) => setEditingArea((a) => ({ ...a, lat: e.target.value }))} required /></div>
@@ -1792,32 +2663,99 @@ export default function AdminView({
                   });
                   assignedVehicleId = vRes.data.id;
                 }
+                const wardLabel =
+                  formatHierarchyWard({
+                    wardNumber: newRoute.wardNumber,
+                    locality: newRoute.locality,
+                    taluk: newRoute.taluk,
+                    district: newRoute.district
+                  }) || newRoute.ward.trim();
                 const res = await adminApi.createRoute({
                   name: newRoute.name.trim(),
-                  ward: newRoute.ward.trim(),
-                  startScheduled: newRoute.startScheduled.trim(),
+                  ward: wardLabel,
+                  stateName: newRoute.stateName,
+                  district: newRoute.district,
+                  taluk: newRoute.taluk,
+                  wardNumber: newRoute.wardNumber,
+                  locality: newRoute.locality,
+                  startScheduled: String(newRoute.startScheduled || "07:00").trim().slice(0, 5),
                   vehicleId: assignedVehicleId,
-                  driverId: newRoute.driverId || null
+                  driverId: newRoute.driverId || null,
+                  stops: newRoute.stops || []
                 });
                 const created = res.data;
                 setState((p) => ({
                   ...p,
-                  routes: [...p.routes, { id: created.id, name: created.name, ward: created.ward, startScheduled: created.startScheduled, vehicleId: created.vehicleId, driverId: created.driverId }],
-                  trips: created.trip ? { ...p.trips, [created.id]: created.trip } : p.trips
+                  routes: [...p.routes, { id: created.id, name: created.name, ward: created.ward, stateName: created.stateName, district: created.district, taluk: created.taluk, wardNumber: created.wardNumber, locality: created.locality, startScheduled: created.startScheduled, vehicleId: created.vehicleId, driverId: created.driverId }],
+                  trips: created.trip ? { ...p.trips, [created.id]: created.trip } : p.trips,
+                  areas: created.stops?.length ? [...p.areas, ...created.stops] : p.areas
                 }));
                 if (onRefreshAdmin) await onRefreshAdmin();
-                setNewRoute({ name: "", ward: "", startScheduled: "07:00", vehicleId: "", newVehicleReg: "", driverId: "" });
+                const shouldAddStop = addStopAfterRoute && !(created.stops?.length);
+                const createdWard = created.ward;
+                const createdId = created.id;
+                setNewRoute({ name: "", ward: "", stateName: "", district: "", taluk: "", wardNumber: "", locality: "", startScheduled: "07:00", vehicleId: "", newVehicleReg: "", driverId: "", stops: [] });
                 setShowRouteModal(false);
-                addToast("Route created.", "success");
+                addToast(
+                  `Route "${created.name}" created${created.stops?.length ? ` with ${created.stops.length} stop(s)` : ""}!`,
+                  "success"
+                );
+                if (shouldAddStop) {
+                  setNewArea((a) => ({
+                    ...a,
+                    ward: createdWard,
+                    stateName: created.stateName || "",
+                    district: created.district || "",
+                    taluk: created.taluk || "",
+                    wardNumber: created.wardNumber || "",
+                    locality: created.locality || "",
+                    name: created.locality || "",
+                    routeId: createdId,
+                    scheduledTime: String(created.startScheduled || "07:30").slice(0, 5)
+                  }));
+                  setShowAreaModal(true);
+                }
               } catch (err) {
                 addToast(err.message || "Could not create route.", "danger");
               }
             }}
           >
-            <div className="field"><label>Route Name</label><input className="input" placeholder="e.g. Route 14-A · Jayanagar East" value={newRoute.name} onChange={(e) => setNewRoute((r) => ({ ...r, name: e.target.value }))} required /></div>
+            <div className="field"><label>Route Name</label><input className="input" placeholder="e.g. Bhadravathi Ward 29 Jannapura Loop" value={newRoute.name} onChange={(e) => setNewRoute((r) => ({ ...r, name: e.target.value }))} required /></div>
+            <div className="field">
+              <label>Location Hierarchy (State → District → Taluk → Ward → Locality)</label>
+              <IndiaLocationSelector
+                compact
+                value={{
+                  stateName: newRoute.stateName,
+                  district: newRoute.district,
+                  taluk: newRoute.taluk,
+                  wardNumber: newRoute.wardNumber,
+                  locality: newRoute.locality
+                }}
+                onChange={(loc) =>
+                  setNewRoute((r) => ({
+                    ...r,
+                    stateName: loc.stateName,
+                    district: loc.district,
+                    taluk: loc.taluk,
+                    wardNumber: loc.wardNumber,
+                    locality: loc.locality,
+                    ward: loc.fullLabel,
+                    name: r.name || (loc.locality ? `${loc.wardNumber ? loc.wardNumber + " " : ""}${loc.locality} Route` : "")
+                  }))
+                }
+                onLocate={(target) => setRouteMapFocus({ ...target, ts: Date.now() })}
+              />
+            </div>
             <div className="grid-2">
-              <div className="field"><label>Ward</label><input className="input" placeholder="e.g. Ward 14" value={newRoute.ward} onChange={(e) => setNewRoute((r) => ({ ...r, ward: e.target.value }))} required /></div>
-              <div className="field"><label>Start Time (24h)</label><input className="input tabular" placeholder="07:00" value={newRoute.startScheduled} onChange={(e) => setNewRoute((r) => ({ ...r, startScheduled: e.target.value }))} required /></div>
+              <div className="field"><label>Start Time</label><input type="time" className="input tabular" value={String(newRoute.startScheduled || "07:00").slice(0, 5)} onChange={(e) => setNewRoute((r) => ({ ...r, startScheduled: e.target.value }))} required /></div>
+              <div className="field">
+                <label>Assign Driver (optional)</label>
+                <select className="select" value={newRoute.driverId} onChange={(e) => setNewRoute((r) => ({ ...r, driverId: e.target.value }))}>
+                  <option value="">— None yet —</option>
+                  {state.drivers.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
+                </select>
+              </div>
             </div>
             <div className="grid-2">
               <div className="field">
@@ -1829,17 +2767,57 @@ export default function AdminView({
               </div>
               <div className="field">
                 <label>Or New Vehicle No. (optional)</label>
-                <input className="input tabular" placeholder="e.g. KA-01-G-5501" value={newRoute.newVehicleReg || ""} onChange={(e) => setNewRoute((r) => ({ ...r, newVehicleReg: e.target.value }))} />
+                <input className="input tabular" placeholder="e.g. KA-14-G-5501" value={newRoute.newVehicleReg || ""} onChange={(e) => setNewRoute((r) => ({ ...r, newVehicleReg: e.target.value }))} />
               </div>
             </div>
             <div className="field">
-              <label>Assign Driver (optional)</label>
-              <select className="select" value={newRoute.driverId} onChange={(e) => setNewRoute((r) => ({ ...r, driverId: e.target.value }))}>
-                <option value="">— None yet —</option>
-                {state.drivers.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.code})</option>)}
-              </select>
+              <label>Plot Stops on Map (auto-centers to your selected Taluk / Ward)</label>
+              <LocationPickerMap
+                height={210}
+                focusTarget={routeMapFocus}
+                multiStops={newRoute.stops || []}
+                onAddStop={(stop) =>
+                  setNewRoute((r) => ({
+                    ...r,
+                    ward: r.ward || stop.ward || "",
+                    stops: [
+                      ...(r.stops || []),
+                      {
+                        ...stop,
+                        ward: stop.ward || r.ward || "",
+                        scheduledTime: r.startScheduled || "07:00",
+                        geofenceRadius: 100
+                      }
+                    ]
+                  }))
+                }
+              />
+              {(newRoute.stops || []).length > 0 && (
+                <div className="row-wrap" style={{ marginTop: 6, gap: 6 }}>
+                  {newRoute.stops.map((st, idx) => (
+                    <span key={`${st.lat}-${st.lng}-${idx}`} className="badge blue" style={{ gap: 5 }}>
+                      {idx + 1}. {st.name}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setNewRoute((r) => ({
+                            ...r,
+                            stops: r.stops.filter((_, i) => i !== idx)
+                          }))
+                        }
+                        style={{ border: 0, background: "none", color: "inherit", padding: 0, fontWeight: 800, cursor: "pointer" }}
+                        title="Remove stop"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-            <button type="submit" className="btn btn-primary btn-lg">Create Route</button>
+            <button type="submit" className="btn btn-primary btn-lg">
+              Create Route{(newRoute.stops || []).length > 0 ? ` (${newRoute.stops.length} stops)` : ""}
+            </button>
           </form>
         </Modal>
       )}
@@ -1879,7 +2857,7 @@ export default function AdminView({
             <div className="field"><label>Route Name</label><input className="input" value={editingRoute.name} onChange={(e) => setEditingRoute((r) => ({ ...r, name: e.target.value }))} required /></div>
             <div className="grid-2">
               <div className="field"><label>Ward</label><input className="input" value={editingRoute.ward} onChange={(e) => setEditingRoute((r) => ({ ...r, ward: e.target.value }))} required /></div>
-              <div className="field"><label>Start Time (24h)</label><input className="input tabular" value={editingRoute.startScheduled} onChange={(e) => setEditingRoute((r) => ({ ...r, startScheduled: e.target.value }))} required /></div>
+              <div className="field"><label>Start Time</label><input type="time" className="input tabular" value={String(editingRoute.startScheduled || "07:00").slice(0, 5)} onChange={(e) => setEditingRoute((r) => ({ ...r, startScheduled: e.target.value }))} required /></div>
             </div>
             <div className="grid-2">
               <div className="field">
@@ -1906,57 +2884,193 @@ export default function AdminView({
         </Modal>
       )}
 
-      {showDriverModal && (
-        <Modal title="Add Driver" onClose={() => setShowDriverModal(false)}>
-          <form
-            className="stack-sm"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                const res = await adminApi.createDriver({
-                  code: newDriver.code.trim().toUpperCase(),
-                  name: newDriver.name.trim(),
-                  phone: newDriver.phone.trim(),
-                  pin: newDriver.pin.trim(),
-                  vehicleId: newDriver.vehicleId || null,
-                  routeId: newDriver.routeId || null
-                });
-                setState((p) => ({ ...p, drivers: [...p.drivers, res.data] }));
-                if (onRefreshAdmin) await onRefreshAdmin();
-                setNewDriver({ code: "", name: "", phone: "", pin: "", vehicleId: "", routeId: "" });
-                setShowDriverModal(false);
-                addToast("Driver account created.", "success");
-              } catch (err) {
-                addToast(err.message || "Could not add driver.", "danger");
-              }
-            }}
-          >
-            <div className="grid-2">
-              <div className="field"><label>Employee Code</label><input className="input" placeholder="e.g. DRV-201" value={newDriver.code} onChange={(e) => setNewDriver((d) => ({ ...d, code: e.target.value }))} required /></div>
-              <div className="field"><label>Login PIN (4–8 digits)</label><input type="password" className="input tabular" minLength={4} maxLength={8} placeholder="e.g. 4321" value={newDriver.pin} onChange={(e) => setNewDriver((d) => ({ ...d, pin: e.target.value }))} required /></div>
-            </div>
-            <div className="field"><label>Full Name</label><input className="input" placeholder="Driver name" value={newDriver.name} onChange={(e) => setNewDriver((d) => ({ ...d, name: e.target.value }))} required /></div>
-            <div className="field"><label>Mobile Number</label><input type="tel" className="input tabular" placeholder="10-digit phone" value={newDriver.phone} onChange={(e) => setNewDriver((d) => ({ ...d, phone: e.target.value }))} required /></div>
-            <div className="grid-2">
-              <div className="field">
-                <label>Assign Vehicle (optional)</label>
-                <select className="select" value={newDriver.vehicleId} onChange={(e) => setNewDriver((d) => ({ ...d, vehicleId: e.target.value }))}>
-                  <option value="">— None yet —</option>
-                  {state.vehicles.map((v) => <option key={v.id} value={v.id}>{v.reg}</option>)}
-                </select>
+      {showDriverModal && (() => {
+        const knownWards = Array.from(
+          new Set([
+            ...state.routes.map((r) => r.ward),
+            ...state.areas.map((a) => a.ward)
+          ].filter(Boolean))
+        );
+        const filteredRoutes = newDriver.areaFilter
+          ? state.routes.filter((r) => r.ward.toLowerCase().includes(newDriver.areaFilter.toLowerCase()))
+          : state.routes;
+        return (
+          <Modal title="Add Driver · Assign Vehicle & Route" onClose={() => setShowDriverModal(false)}>
+            <form
+              className="stack-sm"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                try {
+                  const payload = {
+                    code: newDriver.code.trim().toUpperCase(),
+                    name: newDriver.name.trim(),
+                    phone: newDriver.phone.trim(),
+                    pin: newDriver.pin.trim()
+                  };
+                  if (newDriver.vehicleMode === "new" && newDriver.newVehicleReg.trim()) {
+                    payload.newVehicle = {
+                      reg: newDriver.newVehicleReg.trim().toUpperCase(),
+                      type: newDriver.newVehicleType.trim() || "Auto Tipper (1.5T)",
+                      status: "active",
+                      fuel: Number(newDriver.newVehicleFuel) || 100
+                    };
+                  } else if (newDriver.vehicleId) {
+                    payload.vehicleId = newDriver.vehicleId;
+                  }
+                  if (newDriver.routeMode === "new" && newDriver.newRouteName.trim()) {
+                    const wardLabel =
+                      formatHierarchyWard({
+                        wardNumber: newDriver.wardNumber,
+                        locality: newDriver.locality,
+                        taluk: newDriver.taluk,
+                        district: newDriver.district
+                      }) || (newDriver.newRouteWard || newDriver.areaFilter || "General Area").trim();
+                    payload.newRoute = {
+                      name: newDriver.newRouteName.trim(),
+                      ward: wardLabel,
+                      stateName: newDriver.stateName,
+                      district: newDriver.district,
+                      taluk: newDriver.taluk,
+                      wardNumber: newDriver.wardNumber,
+                      locality: newDriver.locality,
+                      startScheduled: String(newDriver.newRouteStart || "07:00").slice(0, 5)
+                    };
+                  } else if (newDriver.routeId) {
+                    payload.routeId = newDriver.routeId;
+                  }
+
+                  const res = await adminApi.createDriver(payload);
+                  setState((p) => ({ ...p, drivers: [...p.drivers, res.data] }));
+                  if (onRefreshAdmin) await onRefreshAdmin();
+                  setNewDriver({
+                    code: "",
+                    name: "",
+                    phone: "",
+                    pin: "",
+                    areaFilter: "",
+                    vehicleMode: "existing",
+                    vehicleId: "",
+                    newVehicleReg: "",
+                    newVehicleType: "Auto Tipper (1.5T)",
+                    newVehicleFuel: 100,
+                    routeMode: "existing",
+                    routeId: "",
+                    newRouteName: "",
+                    newRouteWard: "",
+                    newRouteStart: "07:00",
+                    stateName: "",
+                    district: "",
+                    taluk: "",
+                    wardNumber: "",
+                    locality: ""
+                  });
+                  setShowDriverModal(false);
+                  addToast("Driver, vehicle & route saved!", "success");
+                } catch (err) {
+                  addToast(err.message || "Could not add driver.", "danger");
+                }
+              }}
+            >
+              <div className="grid-2">
+                <div className="field"><label>Employee Code</label><input className="input" placeholder="e.g. DRV-201" value={newDriver.code} onChange={(e) => setNewDriver((d) => ({ ...d, code: e.target.value }))} required /></div>
+                <div className="field"><label>Login PIN (4–8 digits)</label><input type="password" className="input tabular" minLength={4} maxLength={8} placeholder="e.g. 4321" value={newDriver.pin} onChange={(e) => setNewDriver((d) => ({ ...d, pin: e.target.value }))} required /></div>
               </div>
-              <div className="field">
-                <label>Assign Route (optional)</label>
-                <select className="select" value={newDriver.routeId} onChange={(e) => setNewDriver((d) => ({ ...d, routeId: e.target.value }))}>
-                  <option value="">— None yet —</option>
-                  {state.routes.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                </select>
+              <div className="grid-2">
+                <div className="field"><label>Full Name</label><input className="input" placeholder="Driver name" value={newDriver.name} onChange={(e) => setNewDriver((d) => ({ ...d, name: e.target.value }))} required /></div>
+                <div className="field"><label>Mobile Number</label><input type="tel" className="input tabular" placeholder="10-digit phone" value={newDriver.phone} onChange={(e) => setNewDriver((d) => ({ ...d, phone: e.target.value }))} required /></div>
               </div>
-            </div>
-            <button type="submit" className="btn btn-primary btn-lg">Add Driver</button>
-          </form>
-        </Modal>
-      )}
+
+              <div className="divider" style={{ margin: "6px 0" }} />
+
+              <div className="field">
+                <div className="between">
+                  <label style={{ margin: 0 }}>Vehicle Number</label>
+                  <div className="map-layer-toggle">
+                    <button type="button" className={`map-layer-btn ${newDriver.vehicleMode === "existing" ? "active" : ""}`} onClick={() => setNewDriver((d) => ({ ...d, vehicleMode: "existing" }))}>Existing</button>
+                    <button type="button" className={`map-layer-btn ${newDriver.vehicleMode === "new" ? "active" : ""}`} onClick={() => setNewDriver((d) => ({ ...d, vehicleMode: "new" }))}>+ New Vehicle</button>
+                  </div>
+                </div>
+                {newDriver.vehicleMode === "new" ? (
+                  <div className="grid-2" style={{ marginTop: 6 }}>
+                    <input className="input tabular" placeholder="Vehicle No. (e.g. KA-09-G-2041)" value={newDriver.newVehicleReg} onChange={(e) => setNewDriver((d) => ({ ...d, newVehicleReg: e.target.value }))} required />
+                    <input className="input" placeholder="Type (e.g. Auto Tipper)" value={newDriver.newVehicleType} onChange={(e) => setNewDriver((d) => ({ ...d, newVehicleType: e.target.value }))} />
+                  </div>
+                ) : (
+                  <select className="select" style={{ marginTop: 6 }} value={newDriver.vehicleId} onChange={(e) => setNewDriver((d) => ({ ...d, vehicleId: e.target.value }))}>
+                    <option value="">— Select existing or switch to + New Vehicle —</option>
+                    {state.vehicles.map((v) => <option key={v.id} value={v.id}>{v.reg} · {v.type} ({v.status})</option>)}
+                  </select>
+                )}
+              </div>
+
+              <div className="field">
+                <div className="between">
+                  <label style={{ margin: 0 }}>Route (by Area / Ward)</label>
+                  <div className="map-layer-toggle">
+                    <button type="button" className={`map-layer-btn ${newDriver.routeMode === "existing" ? "active" : ""}`} onClick={() => setNewDriver((d) => ({ ...d, routeMode: "existing" }))}>Existing</button>
+                    <button type="button" className={`map-layer-btn ${newDriver.routeMode === "new" ? "active" : ""}`} onClick={() => setNewDriver((d) => ({ ...d, routeMode: "new" }))}>+ New Route</button>
+                  </div>
+                </div>
+
+                {newDriver.routeMode === "new" ? (
+                  <div className="stack-sm" style={{ marginTop: 6 }}>
+                    <IndiaLocationSelector
+                      compact
+                      value={{
+                        stateName: newDriver.stateName,
+                        district: newDriver.district,
+                        taluk: newDriver.taluk,
+                        wardNumber: newDriver.wardNumber,
+                        locality: newDriver.locality
+                      }}
+                      onChange={(loc) =>
+                        setNewDriver((d) => ({
+                          ...d,
+                          stateName: loc.stateName,
+                          district: loc.district,
+                          taluk: loc.taluk,
+                          wardNumber: loc.wardNumber,
+                          locality: loc.locality,
+                          newRouteWard: loc.fullLabel,
+                          newRouteName:
+                            d.newRouteName ||
+                            (loc.locality ? `${loc.wardNumber ? loc.wardNumber + " " : ""}${loc.locality} Route` : "")
+                        }))
+                      }
+                    />
+                    <div className="grid-2">
+                      <input className="input" placeholder="Route Name (e.g. Ward 29 Jannapura Loop)" value={newDriver.newRouteName} onChange={(e) => setNewDriver((d) => ({ ...d, newRouteName: e.target.value }))} required />
+                      <input type="time" className="input tabular" value={newDriver.newRouteStart} onChange={(e) => setNewDriver((d) => ({ ...d, newRouteStart: e.target.value }))} required />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="stack-sm" style={{ marginTop: 6 }}>
+                    {knownWards.length > 0 && (
+                      <select
+                        className="select"
+                        value={newDriver.areaFilter}
+                        onChange={(e) => setNewDriver((d) => ({ ...d, areaFilter: e.target.value, routeId: "" }))}
+                      >
+                        <option value="">All Areas / Wards</option>
+                        {knownWards.map((w) => <option key={w} value={w}>{w}</option>)}
+                      </select>
+                    )}
+                    <select className="select" value={newDriver.routeId} onChange={(e) => setNewDriver((d) => ({ ...d, routeId: e.target.value }))}>
+                      <option value="">— Select existing or switch to + New Route —</option>
+                      {filteredRoutes.map((r) => <option key={r.id} value={r.id}>{r.name} ({r.ward})</option>)}
+                    </select>
+                  </div>
+                )}
+                <datalist id="cw-wards-list">
+                  {knownWards.map((w) => <option key={w} value={w} />)}
+                </datalist>
+              </div>
+
+              <button type="submit" className="btn btn-primary btn-lg">Save Driver & Assignments</button>
+            </form>
+          </Modal>
+        );
+      })()}
 
       {editingDriver && (
         <Modal title={`Edit Driver · ${editingDriver.name}`} onClose={() => setEditingDriver(null)}>
@@ -2077,9 +3191,25 @@ export default function AdminView({
                 addToast("Create a route first before adding areas.", "warning");
                 return;
               }
+              if (String(newArea.lat ?? "").trim() === "" || String(newArea.lng ?? "").trim() === "" || !Number.isFinite(Number(newArea.lat)) || !Number.isFinite(Number(newArea.lng))) {
+                addToast("Pick a valid location on the map or enter Latitude & Longitude.", "warning");
+                return;
+              }
               try {
+                const wardLabel =
+                  formatHierarchyWard({
+                    wardNumber: newArea.wardNumber,
+                    locality: newArea.locality,
+                    taluk: newArea.taluk,
+                    district: newArea.district
+                  }) || newArea.ward.trim();
                 const res = await adminApi.createArea({
-                  ward: newArea.ward.trim(),
+                  ward: wardLabel,
+                  stateName: newArea.stateName,
+                  district: newArea.district,
+                  taluk: newArea.taluk,
+                  wardNumber: newArea.wardNumber,
+                  locality: newArea.locality,
                   name: newArea.name.trim(),
                   street: newArea.street.trim(),
                   routeId: routeIdToUse,
@@ -2099,6 +3229,11 @@ export default function AdminView({
                 if (onRefreshAdmin) await onRefreshAdmin();
                 setNewArea({
                   ward: newArea.ward,
+                  stateName: newArea.stateName,
+                  district: newArea.district,
+                  taluk: newArea.taluk,
+                  wardNumber: "",
+                  locality: "",
                   name: "",
                   street: "",
                   routeId: routeIdToUse,
@@ -2115,15 +3250,66 @@ export default function AdminView({
               }
             }}
           >
-            <div className="grid-2">
-              <div className="field"><label>Ward</label><input className="input" placeholder="e.g. Ward 14" value={newArea.ward} onChange={(e) => setNewArea((a) => ({ ...a, ward: e.target.value }))} required /></div>
-              <div className="field"><label>Time (24h)</label><input className="input tabular" placeholder="07:30" value={newArea.scheduledTime} onChange={(e) => setNewArea((a) => ({ ...a, scheduledTime: e.target.value }))} required /></div>
+            <div className="field">
+              <label>Location Hierarchy (State → District → Taluk → Ward → Locality)</label>
+              <IndiaLocationSelector
+                compact
+                value={{
+                  stateName: newArea.stateName,
+                  district: newArea.district,
+                  taluk: newArea.taluk,
+                  wardNumber: newArea.wardNumber,
+                  locality: newArea.locality
+                }}
+                onChange={(loc) =>
+                  setNewArea((a) => ({
+                    ...a,
+                    stateName: loc.stateName,
+                    district: loc.district,
+                    taluk: loc.taluk,
+                    wardNumber: loc.wardNumber,
+                    locality: loc.locality,
+                    ward: loc.fullLabel,
+                    name: loc.locality || a.name
+                  }))
+                }
+                onLocate={(target) => {
+                  setAreaMapFocus({ ...target, ts: Date.now() });
+                  setNewArea((a) => ({
+                    ...a,
+                    lat: String(Number(target.lat).toFixed(6)),
+                    lng: String(Number(target.lng).toFixed(6)),
+                    street: a.street || target.place?.street || ""
+                  }));
+                }}
+              />
             </div>
-            <div className="field"><label>Locality Name</label><input className="input" placeholder="e.g. Madhavan Park North" value={newArea.name} onChange={(e) => setNewArea((a) => ({ ...a, name: e.target.value }))} required /></div>
-            <div className="field"><label>Street</label><input className="input" placeholder="e.g. 1st Main, 4th Cross" value={newArea.street} onChange={(e) => setNewArea((a) => ({ ...a, street: e.target.value }))} required /></div>
+            <div className="grid-2">
+              <div className="field"><label>Locality / Stop Name</label><input className="input" placeholder="e.g. Jannapura" value={newArea.name} onChange={(e) => setNewArea((a) => ({ ...a, name: e.target.value }))} required /></div>
+              <div className="field"><label>Scheduled Time</label><input type="time" className="input tabular" value={String(newArea.scheduledTime || "07:30").slice(0, 5)} onChange={(e) => setNewArea((a) => ({ ...a, scheduledTime: e.target.value }))} required /></div>
+            </div>
+            <div className="field"><label>Street / Landmark</label><input className="input" placeholder="e.g. Main Road, Near Bus Stand" value={newArea.street} onChange={(e) => setNewArea((a) => ({ ...a, street: e.target.value }))} required /></div>
             <div className="grid-2">
               <div className="field"><label>Route</label><select className="select" value={newArea.routeId || state.routes[0]?.id || ""} onChange={(e) => setNewArea((a) => ({ ...a, routeId: e.target.value }))} required>{state.routes.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select></div>
               <div className="field"><label>Geofence Radius (m)</label><input type="number" min={40} max={300} className="input tabular" value={newArea.geofenceRadius} onChange={(e) => setNewArea((a) => ({ ...a, geofenceRadius: e.target.value }))} required /></div>
+            </div>
+            <div className="field">
+              <label>Fine-Tune Stop Pin on Map (auto-centered to selected Taluk / Ward)</label>
+              <LocationPickerMap
+                lat={newArea.lat}
+                lng={newArea.lng}
+                focusTarget={areaMapFocus}
+                onPickLocation={({ lat, lng, place }) =>
+                  setNewArea((a) => ({
+                    ...a,
+                    lat: String(lat),
+                    lng: String(lng),
+                    name: a.name || place?.name || "",
+                    street: a.street || place?.street || "",
+                    locality: a.locality || place?.name || ""
+                  }))
+                }
+              />
             </div>
             <div className="grid-2">
               <div className="field"><label>Latitude</label><input type="number" step="any" className="input tabular" value={newArea.lat} onChange={(e) => setNewArea((a) => ({ ...a, lat: e.target.value }))} required /></div>
@@ -2241,9 +3427,110 @@ export default function AdminView({
               <div className="field"><label>Type</label><select className="select" value={newNotice.type} onChange={(e) => setNewNotice((n) => ({ ...n, type: e.target.value }))}><option value="delay">Delay Advisory</option><option value="holiday">Holiday / Reschedule</option><option value="alert">Service Alert</option></select></div>
               <div className="field"><label>Ward</label><select className="select" value={newNotice.ward} onChange={(e) => setNewNotice((n) => ({ ...n, ward: e.target.value }))}>{wardOptions.map((w) => <option key={w}>{w}</option>)}</select></div>
             </div>
+            <div className="between" style={{ gap: 8 }}>
+              <span className="help">Need wording help? Let AI draft a resident-friendly notice.</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={aiBusy || !backendConnected}
+                onClick={async () => {
+                  setAiBusy(true);
+                  try {
+                    const res = await aiApi.draftNotice({
+                      type: newNotice.type,
+                      ward: newNotice.ward,
+                      topic: newNotice.title || newNotice.message
+                    });
+                    if (res.data?.title || res.data?.message) {
+                      setNewNotice((n) => ({
+                        ...n,
+                        title: res.data.title || n.title,
+                        message: res.data.message || n.message
+                      }));
+                      addToast(`AI drafted notice (${res.data.engine === "gemini" ? "Gemini" : "built-in"}).`, "success");
+                    }
+                  } catch (err) {
+                    addToast(err.message || "Could not draft notice.", "warning");
+                  } finally {
+                    setAiBusy(false);
+                  }
+                }}
+              >
+                {aiBusy ? "Drafting…" : "✨ AI Draft Notice"}
+              </button>
+            </div>
             <div className="field"><label>Headline</label><input className="input" value={newNotice.title} onChange={(e) => setNewNotice((n) => ({ ...n, title: e.target.value }))} required /></div>
             <div className="field"><label>Message</label><textarea className="textarea" value={newNotice.message} onChange={(e) => setNewNotice((n) => ({ ...n, message: e.target.value }))} required /></div>
             <button type="submit" className="btn btn-primary btn-lg">Publish Notice</button>
+          </form>
+        </Modal>
+      )}
+
+      {showProfileModal && (
+        <Modal title="Admin Profile & Change Password" onClose={() => setShowProfileModal(false)}>
+          <form
+            className="stack-sm"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (profileForm.newPassword && !profileForm.currentPassword) {
+                addToast("Enter your current password to set a new password.", "warning");
+                return;
+              }
+              try {
+                const payload = {
+                  name: profileForm.name.trim(),
+                  email: profileForm.email.trim(),
+                  ...(profileForm.phone.trim() ? { phone: profileForm.phone.trim() } : {}),
+                  ...(profileForm.newPassword
+                    ? { currentPassword: profileForm.currentPassword, newPassword: profileForm.newPassword }
+                    : {})
+                };
+                const res = await authApi.updateAdminProfile(payload);
+                if (res.data) {
+                  setState((p) => ({
+                    ...p,
+                    session: {
+                      ...p.session,
+                      adminName: res.data.name,
+                      adminEmail: res.data.email
+                    }
+                  }));
+                }
+                setShowProfileModal(false);
+                setProfileForm((f) => ({ ...f, currentPassword: "", newPassword: "" }));
+                addToast("Admin profile updated successfully!", "success");
+              } catch (err) {
+                addToast(err.message || "Could not update profile.", "danger");
+              }
+            }}
+          >
+            <div className="field">
+              <label>Full Name</label>
+              <input className="input" value={profileForm.name} onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))} required />
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Email</label>
+                <input type="email" className="input" value={profileForm.email} onChange={(e) => setProfileForm((f) => ({ ...f, email: e.target.value }))} required />
+              </div>
+              <div className="field">
+                <label>Mobile Number (optional)</label>
+                <input type="tel" maxLength={10} className="input tabular" placeholder="10-digit phone" value={profileForm.phone} onChange={(e) => setProfileForm((f) => ({ ...f, phone: e.target.value }))} />
+              </div>
+            </div>
+            <div className="divider" style={{ margin: "4px 0" }} />
+            <div className="help">Leave password fields blank to keep your current password.</div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Current Password</label>
+                <input type="password" className="input" value={profileForm.currentPassword} onChange={(e) => setProfileForm((f) => ({ ...f, currentPassword: e.target.value }))} />
+              </div>
+              <div className="field">
+                <label>New Password (6+ chars)</label>
+                <input type="password" minLength={6} className="input" value={profileForm.newPassword} onChange={(e) => setProfileForm((f) => ({ ...f, newPassword: e.target.value }))} />
+              </div>
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg">Save Changes</button>
           </form>
         </Modal>
       )}

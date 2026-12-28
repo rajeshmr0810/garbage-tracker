@@ -12,6 +12,7 @@ import { openApiSpec } from "../docs/openapi.js";
 import { getLiveStatus } from "../realtime/liveTracker.js";
 import { getCacheJson, getRedisStatus, setCacheJson } from "../cache/redisClient.js";
 import { getOtpDeliveryStatus } from "../services/otpDelivery.js";
+import { searchWasteGuide } from "../data/wasteGuide.js";
 
 const router = Router();
 
@@ -78,6 +79,14 @@ router.get("/live/status", (_req, res) => {
   res.json({
     ok: true,
     data: getLiveStatus()
+  });
+});
+
+router.get("/waste-guide", (req, res) => {
+  const q = String(req.query?.q || "");
+  res.json({
+    ok: true,
+    data: searchWasteGuide(q)
   });
 });
 

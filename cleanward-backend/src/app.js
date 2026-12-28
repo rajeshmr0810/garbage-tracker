@@ -11,6 +11,7 @@ import authRoutes from "./routes/authRoutes.js";
 import residentRoutes from "./routes/residentRoutes.js";
 import driverRoutes from "./routes/driverRoutes.js";
 import adminRoutes from "./routes/adminRoutes.js";
+import aiRoutes from "./routes/aiRoutes.js";
 
 export function createApp() {
   store.init();
@@ -44,6 +45,7 @@ export function createApp() {
     app.use((req, res, next) => {
       const start = Date.now();
       res.on("finish", () => {
+        if (req.originalUrl === "/api/v1/driver/trip/location" && res.statusCode < 400) return;
         console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms`);
       });
       next();
@@ -80,6 +82,7 @@ export function createApp() {
   app.use("/api/v1/resident", residentRoutes);
   app.use("/api/v1/driver", driverRoutes);
   app.use("/api/v1/admin", adminRoutes);
+  app.use("/api/v1/ai", aiRoutes);
 
   // Serve built React SPA on the same live server (production / single-command mode)
   if (serveFrontend) {

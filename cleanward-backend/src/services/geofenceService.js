@@ -29,7 +29,10 @@ export function evaluateGeofence(state, routeId, lat, lng, nowMs = Date.now()) {
         autoCompleted: true,
         needsConfirmation: true
       };
-      trip.progress = 0.08;
+      const completedCount = stops.filter(
+        (s) => trip.stopStatuses?.[s.id]?.status === "completed"
+      ).length;
+      trip.progress = stops.length ? Number((completedCount / stops.length).toFixed(3)) : 0;
 
       const auditEntry = appendAudit(state, {
         actor: "Geofence Engine",

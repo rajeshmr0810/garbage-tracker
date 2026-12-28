@@ -115,6 +115,8 @@ export const publicApi = {
     const qs = new URLSearchParams(params).toString();
     return apiFetch(`/routes${qs ? `?${qs}` : ""}`);
   },
+  wasteGuide: (q = "") =>
+    apiFetch(`/waste-guide${q ? `?q=${encodeURIComponent(q)}` : ""}`),
   notices: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return apiFetch(`/notices${qs ? `?${qs}` : ""}`);
@@ -148,12 +150,17 @@ export const authApi = {
       method: "POST",
       body: payload
     }),
+  updateAdminProfile: (data) =>
+    apiFetch("/auth/admin/profile", { method: "PATCH", body: data, tokenRole: "admin" }),
+  updateDriverProfile: (data) =>
+    apiFetch("/auth/driver/profile", { method: "PATCH", body: data, tokenRole: "driver" }),
   me: (tokenRole) => apiFetch("/auth/me", { tokenRole }),
   logout: () => apiFetch("/auth/logout", { method: "POST" })
 };
 
 export const residentApi = {
-  getComplaints: () => apiFetch("/resident/complaints", { tokenRole: "resident" }),
+  getComplaints: (phone = "") =>
+    apiFetch(`/resident/complaints${phone ? `?phone=${encodeURIComponent(phone)}` : ""}`, { tokenRole: "resident" }),
   createComplaint: (data) =>
     apiFetch("/resident/complaints", { method: "POST", body: data, tokenRole: "resident" }),
   getPickupConfirmations: () => apiFetch("/resident/pickup-confirmations"),
@@ -170,7 +177,12 @@ export const residentApi = {
     apiFetch(`/resident/overflow-reports/${encodeURIComponent(id)}/confirm`, { method: "POST" }),
   getRatings: () => apiFetch("/resident/ratings"),
   createRating: (data) =>
-    apiFetch("/resident/ratings", { method: "POST", body: data })
+    apiFetch("/resident/ratings", { method: "POST", body: data }),
+  getBulkPickups: () => apiFetch("/resident/bulk-pickups"),
+  createBulkPickup: (data) =>
+    apiFetch("/resident/bulk-pickups", { method: "POST", body: data }),
+  getGreenPoints: (phone = "") =>
+    apiFetch(`/resident/green-points${phone ? `?phone=${encodeURIComponent(phone)}` : ""}`)
 };
 
 export const driverApi = {
@@ -197,7 +209,9 @@ export const driverApi = {
   syncQueue: (events) =>
     apiFetch("/driver/sync", { method: "POST", body: { events }, tokenRole: "driver" }),
   createVehicleIssue: (data) =>
-    apiFetch("/driver/vehicle-issues", { method: "POST", body: data, tokenRole: "driver" })
+    apiFetch("/driver/vehicle-issues", { method: "POST", body: data, tokenRole: "driver" }),
+  reportRoadBlock: (data) =>
+    apiFetch("/driver/road-blocks", { method: "POST", body: data, tokenRole: "driver" })
 };
 
 export const adminApi = {
@@ -335,5 +349,73 @@ export const adminApi = {
   downloadAuditCsv: (filename) =>
     downloadCsvFromApi("/admin/exports/audit-log.csv", filename, "admin"),
   downloadOverflowCsv: (filename) =>
-    downloadCsvFromApi("/admin/exports/overflow.csv", filename, "admin")
+    downloadCsvFromApi("/admin/exports/overflow.csv", filename, "admin"),
+  downloadMonthlyReportCsv: (filename) =>
+    downloadCsvFromApi("/admin/exports/monthly-report.csv", filename, "admin"),
+  getBulkPickups: () => apiFetch("/admin/bulk-pickups", { tokenRole: "admin" }),
+  updateBulkPickup: (id, data) =>
+    apiFetch(`/admin/bulk-pickups/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: data,
+      tokenRole: "admin"
+    }),
+  getGreenPoints: () => apiFetch("/admin/green-points", { tokenRole: "admin" }),
+  awardGreenPoints: (data) =>
+    apiFetch("/admin/green-points/award", {
+      method: "POST",
+      body: data,
+      tokenRole: "admin"
+    })
+};
+
+export const aiApi = {
+  status: () => apiFetch("/ai/status"),
+  classifyComplaint: (data) =>
+    apiFetch("/ai/classify-complaint", { method: "POST", body: data }),
+  wasteChat: (question) =>
+    apiFetch("/ai/waste-chat", { method: "POST", body: { question } }),
+  driverBriefing: () =>
+    apiFetch("/ai/driver/briefing", { tokenRole: "driver" }),
+  driverOptimizeRoute: (coords = null) =>
+    apiFetch("/ai/driver/optimize-route", {
+      method: "POST",
+      body: coords || {},
+      tokenRole: "driver"
+    }),
+  driverSuggestDelay: (note) =>
+    apiFetch("/ai/driver/suggest-delay", {
+      method: "POST",
+      body: { note },
+      tokenRole: "driver"
+    }),
+  adminInsights: () =>
+    apiFetch("/ai/admin/insights", { tokenRole: "admin" }),
+  setAutoAssignSetting: (autoAssignComplaints) =>
+    apiFetch("/ai/admin/settings", {
+      method: "PATCH",
+      body: { autoAssignComplaints },
+      tokenRole: "admin"
+    }),
+  autoAssignComplaints: () =>
+    apiFetch("/ai/admin/auto-assign-complaints", {
+      method: "POST",
+      tokenRole: "admin"
+    }),
+  optimizeRoute: (routeId) =>
+    apiFetch(`/ai/admin/optimize-route/${encodeURIComponent(routeId)}`, {
+      method: "POST",
+      tokenRole: "admin"
+    }),
+  draftNotice: (data) =>
+    apiFetch("/ai/admin/draft-notice", {
+      method: "POST",
+      body: data,
+      tokenRole: "admin"
+    }),
+  draftComplaintReply: (data) =>
+    apiFetch("/ai/admin/draft-complaint-reply", {
+      method: "POST",
+      body: data,
+      tokenRole: "admin"
+    })
 };

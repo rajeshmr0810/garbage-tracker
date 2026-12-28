@@ -22,8 +22,8 @@ export function buildComplaintsCsv(state, nowMs = Date.now()) {
       const area = state.areas.find((a) => a.id === c.areaId);
       return [
         c.id,
-        area?.ward || "",
-        area?.name || "",
+        area?.ward || c.ward || "",
+        area?.name || c.areaName || "",
         c.date,
         c.issueType,
         c.status,
@@ -69,6 +69,43 @@ export function buildOverflowCsv(state) {
         r.lat,
         r.lng,
         new Date(r.createdAt).toISOString()
+      ];
+    })
+  ];
+  return toCsv(rows);
+}
+
+export function buildMonthlyWardReportCsv(state, nowMs = Date.now()) {
+  const wards = Array.from(new Set([
+    ...state.areas.map((a) => a.ward),
+    ...state.routes.map((r) => r.ward)
+  ])).filter(Boolean);
+
+  const rows = [
+    ["Ward", "Areas", "Routes", "ComplaintsTotal", "ComplaintsResolved", "OverdueSLA", "OverflowReports", "BulkPickups", "AvgRating", "GeneratedAtISO"],
+    ...wards.map((ward) => {
+      const wardAreaIds = new Set(state.areas.filter((a) => a.ward === ward).map((a) => a.id));
+      const wardRoutes = state.routes.filter((r) => r.ward === ward);
+      const cmps = state.complaints.filter((c) => wardAreaIds.has(c.areaId) || c.ward === ward);
+      const resolved = cmps.filter((c) => c.status === "Resolved").length;
+      const overdue = cmps.filter((c) => getComplaintSla(c, nowMs).overdue).length;
+      const ovfs = (state.overflowReports || []).filter((o) => wardAreaIds.has(o.areaId));
+      const bulks = (state.bulkPickups || []).filter((b) => wardAreaIds.has(b.areaId));
+      const ratings = (state.ratings || []).filter((r) => wardAreaIds.has(r.areaId));
+      const avgRating = ratings.length
+        ? (ratings.reduce((sum, r) => sum + Number(r.stars || 0), 0) / ratings.length).toFixed(2)
+        : "—";
+      return [
+        ward,
+        wardAreaIds.size,
+        wardRoutes.length,
+        cmps.length,
+        resolved,
+        overdue,
+        ovfs.length,
+        bulks.length,
+        avgRating,
+        new Date(nowMs).toISOString()
       ];
     })
   ];

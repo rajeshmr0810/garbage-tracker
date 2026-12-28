@@ -1,17 +1,19 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
-  CheckIcon, ClockIcon, LogoutIcon, PinIcon, RadarIcon, RefreshIcon, TruckIcon,
+  CameraIcon, CheckIcon, ClockIcon, EditIcon, LogoutIcon, PinIcon, RadarIcon, RefreshIcon, TruckIcon,
   WifiOffIcon, WrenchIcon
 } from "./Icons.jsx";
 import Modal from "./Modal.jsx";
 import WardMap from "./WardMap.jsx";
-import { appendAudit, fmtAgo, fmtClock, fmtClockSec, getRouteStops, nextCodeId } from "../data/seedData.js";
-import { authApi, clearToken, driverApi, getToken, setToken } from "../lib/api.js";
+import { appendAudit, compressImageFile, fmtAgo, fmtClock, fmtClockSec, fmtTime12, getRouteStops, nextCodeId } from "../data/seedData.js";
+import { aiApi, authApi, clearToken, driverApi, getToken, setToken } from "../lib/api.js";
+import { t } from "../data/i18n.js";
 
 export default function DriverView({
   state,
   setState,
   nowMs,
+  lang = "en",
   offline,
   enqueueOrRun,
   onToggleOffline,
@@ -39,6 +41,175 @@ export default function DriverView({
     severity: "High",
     description: ""
   });
+  const [proofTarget, setProofTarget] = useState(null);
+  const [proofForm, setProofForm] = useState({ qrCode: "", proofPhoto: null });
+  const [showBlockModal, setShowBlockModal] = useState(false);
+  const [blockForm, setBlockForm] = useState({ areaId: "", severity: "Medium", reason: "", photo: null });
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileForm, setProfileForm] = useState({ name: "", phone: "", currentPin: "", newPin: "" });
+  const [listening, setListening] = useState(false);
+  const [aiBriefing, setAiBriefing] = useState(null);
+  const [aiOpt, setAiOpt] = useState(null);
+  const [aiDelayNote, setAiDelayNote] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState("off"); // "off" | "waiting" | "live" | "denied" | "unavailable"
+  const [gpsError, setGpsError] = useState("");
+  const [gpsMeta, setGpsMeta] = useState(null); // { lat, lng, accuracyM, speedKmh, pings }
+  const lastGpsSentRef = useRef(0);
+  const lastGpsCoordRef = useRef(null);
+
+  const activeDriverObj = state.session.driverId
+    ? state.drivers.find((d) => d.id === state.session.driverId) || null
+    : null;
+  const activeRouteObj = activeDriverObj
+    ? state.routes.find((r) => r.driverId === activeDriverObj.id) ||
+      state.routes.find((r) => r.id === activeDriverObj.routeId) ||
+      null
+    : null;
+  const activeTripObj = activeRouteObj ? state.trips[activeRouteObj.id] : null;
+  const shouldStreamGps = Boolean(
+    activeRouteObj && activeTripObj?.active && activeTripObj?.locationSharing
+  );
+
+  const pushLiveCoord = (routeId, lat, lng, extra = {}) => {
+    const cleanLat = Number(lat);
+    const cleanLng = Number(lng);
+    if (!Number.isFinite(cleanLat) || !Number.isFinite(cleanLng)) return;
+
+    enqueueOrRun(
+      `GPS ping ${routeId}`,
+      (prev) => ({
+        ...prev,
+        trips: {
+          ...prev.trips,
+          [routeId]: {
+            ...(prev.trips[routeId] || { stopStatuses: {} }),
+            active: true,
+            locationSharing: true,
+            lastLat: cleanLat,
+            lastLng: cleanLng,
+            lastUpdated: Date.now()
+          }
+        }
+      }),
+      { type: "location", lat: cleanLat, lng: cleanLng }
+    );
+
+    if (!offline && backendConnected && getToken("driver")) {
+      driverApi
+        .pingLocation({
+          lat: cleanLat,
+          lng: cleanLng,
+          speedKmh: extra.speedKmh ?? undefined,
+          accuracyM: extra.accuracyM ?? undefined
+        })
+        .catch(() => {
+          // silently retry on next GPS tick
+        });
+    }
+  };
+
+  // Automatically stream the driver's real device GPS while Trip is active & Location Sharing is ON
+  useEffect(() => {
+    if (!shouldStreamGps || !activeRouteObj?.id) {
+      setGpsStatus("off");
+      setGpsError("");
+      return;
+    }
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGpsStatus("unavailable");
+      setGpsError("GPS geolocation is not supported by this browser.");
+      return;
+    }
+
+    setGpsStatus("waiting");
+    setGpsError("");
+    const routeId = activeRouteObj.id;
+
+    const onSuccess = (pos) => {
+      const now = Date.now();
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      const speedKmh =
+        pos.coords.speed != null && Number.isFinite(pos.coords.speed)
+          ? Number((pos.coords.speed * 3.6).toFixed(1))
+          : null;
+      const accuracyM =
+        pos.coords.accuracy != null && Number.isFinite(pos.coords.accuracy)
+          ? Math.round(pos.coords.accuracy)
+          : null;
+
+      setGpsStatus("live");
+      setGpsError("");
+
+      const prevCoord = lastGpsCoordRef.current;
+      const moved =
+        !prevCoord ||
+        Math.abs(lat - prevCoord.lat) > 0.00001 ||
+        Math.abs(lng - prevCoord.lng) > 0.00001;
+      const elapsed = now - lastGpsSentRef.current;
+
+      // Send immediately on first fix, every ~1s when moving, or every 3s while stationary
+      if (prevCoord && ((moved && elapsed < 1_000) || (!moved && elapsed < 3_000))) {
+        return;
+      }
+
+      lastGpsSentRef.current = now;
+      lastGpsCoordRef.current = { lat, lng };
+      setGpsMeta((m) => ({
+        lat,
+        lng,
+        accuracyM,
+        speedKmh,
+        pings: (m?.pings || 0) + 1
+      }));
+      pushLiveCoord(routeId, lat, lng, { speedKmh, accuracyM });
+    };
+
+    const onError = (err) => {
+      if (err?.code === 1) {
+        setGpsStatus("denied");
+        setGpsError("Location permission denied. Allow location access in browser settings so residents & admin can track you live.");
+      } else {
+        setGpsStatus("waiting");
+        setGpsError("Waiting for GPS signal…");
+      }
+    };
+
+    navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+      enableHighAccuracy: true,
+      timeout: 12_000,
+      maximumAge: 0
+    });
+
+    const watchId = navigator.geolocation.watchPosition(onSuccess, onError, {
+      enableHighAccuracy: true,
+      timeout: 15_000,
+      maximumAge: 0
+    });
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+      lastGpsCoordRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shouldStreamGps, activeRouteObj?.id, offline, backendConnected]);
+
+  const loadAiBriefing = async () => {
+    if (!backendConnected || !getToken("driver")) return;
+    try {
+      const res = await aiApi.driverBriefing();
+      setAiBriefing(res.data || null);
+    } catch {
+      // silent
+    }
+  };
+
+  useEffect(() => {
+    if (!backendConnected || !state.session.driverId || !getToken("driver")) return;
+    loadAiBriefing();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendConnected, state.session.driverId, state.driverTab]);
 
   if (!state.session.driverId || (backendConnected && !getToken("driver"))) {
     const performLogin = async (code, pin) => {
@@ -385,7 +556,7 @@ export default function DriverView({
             trips: { ...prev.trips, [route.id]: res.data }
           }));
         }
-        addToast(starting ? "Trip started! Sharing location every 30s." : "Trip stopped.");
+        addToast(starting ? "Trip started! Streaming continuous live GPS location." : "Trip stopped.");
       } catch (err) {
         handleDriverError(err, "Could not update trip status.");
       }
@@ -408,13 +579,16 @@ export default function DriverView({
       }),
       { type: starting ? "trip_start" : "trip_stop" }
     );
-    if (!offline) addToast(starting ? "Trip started! Sharing location every 30s." : "Trip stopped.");
+    if (!offline) addToast(starting ? "Trip started! Streaming continuous live GPS location." : "Trip stopped.");
   };
 
-  const markDone = async (stop) => {
+  const markDone = async (stop, proof = null) => {
     if (!offline && backendConnected && getToken("driver")) {
       try {
-        const res = await driverApi.updateStop(stop.id, { action: "complete" });
+        const payload = { action: "complete" };
+        if (proof?.proofPhoto) payload.proofPhoto = proof.proofPhoto;
+        if (proof?.qrCode) payload.qrCode = proof.qrCode;
+        const res = await driverApi.updateStop(stop.id, payload);
         setState((prev) => ({
           ...prev,
           trips: {
@@ -429,13 +603,20 @@ export default function DriverView({
                   completedAt: Date.now(),
                   note: "",
                   autoCompleted: false,
-                  needsConfirmation: false
+                  needsConfirmation: false,
+                  proofPhoto: proof?.proofPhoto || null,
+                  qrCode: proof?.qrCode || null
                 }
               }
             }
           }
         }));
-        addToast(`${stop.name} marked completed!`, "success");
+        addToast(
+          proof?.qrCode || proof?.proofPhoto
+            ? `${stop.name} completed with proof!`
+            : `${stop.name} marked completed!`,
+          "success"
+        );
       } catch (err) {
         handleDriverError(err, "Failed to save stop status.");
         if (err?.status !== 401 && onRefreshDriverRoute) onRefreshDriverRoute();
@@ -444,31 +625,138 @@ export default function DriverView({
     }
     enqueueOrRun(
       `Mark done: ${stop.name}`,
-      (prev) => ({
-        ...prev,
-        trips: {
-          ...prev.trips,
-          [route.id]: {
-            ...(prev.trips[route.id] || {}),
-            lastUpdated: Date.now(),
-            progress: 0.08,
-            stopStatuses: {
-              ...(prev.trips[route.id]?.stopStatuses || {}),
-              [stop.id]: { status: "completed", completedAt: Date.now(), note: "", autoCompleted: false, needsConfirmation: false }
-            }
+      (prev) => {
+        const curTrip = prev.trips[route.id] || {};
+        const nextStopStatuses = {
+          ...(curTrip.stopStatuses || {}),
+          [stop.id]: {
+            status: "completed",
+            completedAt: Date.now(),
+            note: "",
+            autoCompleted: false,
+            needsConfirmation: false,
+            proofPhoto: proof?.proofPhoto || null,
+            qrCode: proof?.qrCode || null
           }
-        },
-        auditLog: appendAudit(prev, {
-          actor: `${driver.name} (${driver.code})`,
-          role: "driver",
-          category: "Route",
-          target: stop.name,
-          detail: "Manually marked stop completed"
-        })
-      }),
+        };
+        const done = stops.filter((x) => nextStopStatuses[x.id]?.status === "completed").length;
+        return {
+          ...prev,
+          trips: {
+            ...prev.trips,
+            [route.id]: {
+              ...curTrip,
+              lastUpdated: Date.now(),
+              progress: stops.length ? Number((done / stops.length).toFixed(3)) : 0,
+              stopStatuses: nextStopStatuses
+            }
+          },
+          auditLog: appendAudit(prev, {
+            actor: `${driver.name} (${driver.code})`,
+            role: "driver",
+            category: "Route",
+            target: stop.name,
+            detail: proof?.qrCode ? `Marked stop completed with QR (${proof.qrCode})` : "Manually marked stop completed"
+          })
+        };
+      },
       { type: "stop_status", areaId: stop.id, status: "completed", note: "" }
     );
     if (!offline) addToast(`${stop.name} marked completed!`, "success");
+  };
+
+  const handleVoiceCommand = () => {
+    const SpeechRec = typeof window !== "undefined" ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
+    if (!SpeechRec) {
+      addToast("Voice commands are not supported in this browser. Try Chrome or Edge.", "warning");
+      return;
+    }
+    try {
+      const rec = new SpeechRec();
+      rec.lang = "en-IN";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      setListening(true);
+      rec.onresult = (event) => {
+        const transcript = String(event.results?.[0]?.[0]?.transcript || "").toLowerCase().trim();
+        const nextPending = stops.find((s) => (trip?.stopStatuses?.[s.id]?.status || "pending") === "pending");
+        if (transcript.includes("start trip")) {
+          if (!trip.active) toggleTrip();
+          else addToast("Trip is already active.", "warning");
+        } else if (transcript.includes("stop trip")) {
+          if (trip.active) toggleTrip();
+          else addToast("Trip is already stopped.", "warning");
+        } else if (transcript.includes("mark done") || transcript.includes("done") || transcript.includes("complete")) {
+          if (nextPending) markDone(nextPending);
+          else addToast("No pending stops left.", "warning");
+        } else if (transcript.includes("report delay") || transcript.includes("delay")) {
+          if (nextPending) setDelayTarget(nextPending);
+          else addToast("No pending stop to mark delayed.", "warning");
+        } else if (transcript.includes("blocked") || transcript.includes("block")) {
+          setBlockForm((f) => ({ ...f, areaId: nextPending?.id || stops[0]?.id || "" }));
+          setShowBlockModal(true);
+        } else {
+          addToast(`Heard "${transcript}" — try: "start trip", "stop trip", "mark done", "report delay", or "blocked road".`, "warning");
+        }
+      };
+      rec.onerror = () => {
+        addToast("Could not capture voice command. Check microphone permission.", "warning");
+      };
+      rec.onend = () => setListening(false);
+      rec.start();
+    } catch {
+      setListening(false);
+      addToast("Voice recognition failed to start.", "warning");
+    }
+  };
+
+  const handleSaveBlockReport = async (e) => {
+    e.preventDefault();
+    if (backendConnected && getToken("driver")) {
+      try {
+        await driverApi.reportRoadBlock({
+          areaId: blockForm.areaId || undefined,
+          severity: blockForm.severity,
+          reason: blockForm.reason.trim(),
+          photo: blockForm.photo || undefined
+        });
+        setShowBlockModal(false);
+        setBlockForm({ areaId: "", severity: "Medium", reason: "", photo: null });
+        if (onRefreshDriverRoute) await onRefreshDriverRoute();
+        addToast("Blocked road reported & alert notice published!", "warning");
+      } catch (err) {
+        handleDriverError(err, "Failed to report blocked road.");
+      }
+      return;
+    }
+    setShowBlockModal(false);
+    addToast("Backend required to publish blocked road alerts.", "warning");
+  };
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    if (profileForm.newPin && !profileForm.currentPin) {
+      addToast("Enter your current PIN to set a new PIN.", "warning");
+      return;
+    }
+    try {
+      const res = await authApi.updateDriverProfile({
+        name: profileForm.name.trim(),
+        phone: profileForm.phone.trim(),
+        ...(profileForm.newPin ? { currentPin: profileForm.currentPin, newPin: profileForm.newPin } : {})
+      });
+      if (res.data) {
+        setState((prev) => ({
+          ...prev,
+          drivers: prev.drivers.map((d) => (d.id === res.data.id ? { ...d, ...res.data } : d))
+        }));
+      }
+      setShowProfileModal(false);
+      setProfileForm((f) => ({ ...f, currentPin: "", newPin: "" }));
+      addToast("Profile updated successfully!", "success");
+    } catch (err) {
+      handleDriverError(err, "Could not update profile.");
+    }
   };
 
   const confirmGeofenceStop = async (stop) => {
@@ -556,34 +844,39 @@ export default function DriverView({
       return;
     }
     const radius = nextPending.geofenceRadius || 100;
-    enqueueOrRun(`Geofence auto-complete: ${nextPending.name}`, (prev) => ({
-      ...prev,
-      trips: {
-        ...prev.trips,
-        [route.id]: {
-          ...(prev.trips[route.id] || {}),
-          lastUpdated: Date.now(),
-          progress: 0.08,
-          stopStatuses: {
-            ...(prev.trips[route.id]?.stopStatuses || {}),
-            [nextPending.id]: {
-              status: "completed",
-              completedAt: Date.now(),
-              note: `Auto-marked inside ${radius}m geofence`,
-              autoCompleted: true,
-              needsConfirmation: true
-            }
-          }
+    enqueueOrRun(`Geofence auto-complete: ${nextPending.name}`, (prev) => {
+      const curTrip = prev.trips[route.id] || {};
+      const nextStopStatuses = {
+        ...(curTrip.stopStatuses || {}),
+        [nextPending.id]: {
+          status: "completed",
+          completedAt: Date.now(),
+          note: `Auto-marked inside ${radius}m geofence`,
+          autoCompleted: true,
+          needsConfirmation: true
         }
-      },
-      auditLog: appendAudit(prev, {
-        actor: "Geofence Engine",
-        role: "system",
-        category: "Route",
-        target: `${route.id} · ${nextPending.name}`,
-        detail: `Vehicle entered ${radius}m zone — auto-marked done (awaiting driver confirm)`
-      })
-    }));
+      };
+      const done = stops.filter((x) => nextStopStatuses[x.id]?.status === "completed").length;
+      return {
+        ...prev,
+        trips: {
+          ...prev.trips,
+          [route.id]: {
+            ...curTrip,
+            lastUpdated: Date.now(),
+            progress: stops.length ? Number((done / stops.length).toFixed(3)) : 0,
+            stopStatuses: nextStopStatuses
+          }
+        },
+        auditLog: appendAudit(prev, {
+          actor: "Geofence Engine",
+          role: "system",
+          category: "Route",
+          target: `${route.id} · ${nextPending.name}`,
+          detail: `Vehicle entered ${radius}m zone — auto-marked done (awaiting driver confirm)`
+        })
+      };
+    });
     if (!offline) addToast(`Geofence triggered for ${nextPending.name} (${radius}m)! Please confirm or correct.`, "success");
   };
 
@@ -830,6 +1123,35 @@ export default function DriverView({
           ))}
         </div>
         <div className="row-wrap">
+          <button
+            type="button"
+            className={`btn btn-sm ${listening ? "btn-amber" : "btn-secondary"}`}
+            onClick={handleVoiceCommand}
+            disabled={listening}
+            title="Speak: start trip, stop trip, mark done, report delay, blocked road"
+          >
+            🎤 {listening ? "Listening…" : t(lang, "voiceCmd")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              setBlockForm({ areaId: stops[0]?.id || "", severity: "Medium", reason: "", photo: null });
+              setShowBlockModal(true);
+            }}
+          >
+            {t(lang, "blockedRoad")}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              setProfileForm({ name: driver.name || "", phone: driver.phone || "", currentPin: "", newPin: "" });
+              setShowProfileModal(true);
+            }}
+          >
+            <EditIcon /> Profile & PIN
+          </button>
           <label className="switch">
             <input type="checkbox" checked={state.simulatedOffline} onChange={(e) => onToggleOffline(e.target.checked)} />
             <span className="switch-track" />
@@ -865,13 +1187,117 @@ export default function DriverView({
       {state.driverTab === "route" && (
         <div className="grid-asymmetric">
           <div className="stack">
+            {backendConnected && (
+              <div className="card compact" style={{ background: "var(--surface-muted)" }}>
+                <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <div>
+                    <strong style={{ fontSize: 14 }}>✨ AI Driver Copilot</strong>
+                    <div className="help">{aiBriefing?.headline || "Real-time route tips, hotspots & optimal stop order"}</div>
+                  </div>
+                  <div className="row-wrap" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={loadAiBriefing}
+                    >
+                      Refresh Tips
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={aiBusy || stops.length < 2}
+                      onClick={async () => {
+                        setAiBusy(true);
+                        try {
+                          const coords =
+                            trip?.lastLat != null && trip?.lastLng != null
+                              ? { lat: trip.lastLat, lng: trip.lastLng }
+                              : null;
+                          const res = await aiApi.driverOptimizeRoute(coords);
+                          setAiOpt(res.data);
+                          if (res.data?.changed && res.data.savedKm > 0) {
+                            addToast(`AI found a shorter order saving ${res.data.savedKm} km (~${res.data.savedMinutes} min)!`, "success");
+                          } else {
+                            addToast("Current stop order is already optimal!", "success");
+                          }
+                        } catch (err) {
+                          addToast(err.message || "Could not optimize route.", "warning");
+                        } finally {
+                          setAiBusy(false);
+                        }
+                      }}
+                    >
+                      {aiBusy ? "Optimizing…" : "AI Optimize Route"}
+                    </button>
+                  </div>
+                </div>
+                {(aiBriefing?.tips || []).length > 0 && (
+                  <ul style={{ margin: "8px 0 0", paddingLeft: 18, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {aiBriefing.tips.slice(0, 4).map((tip, i) => <li key={i}>{tip}</li>)}
+                  </ul>
+                )}
+                {aiOpt && (
+                  <div className="notice success" style={{ marginTop: 8, padding: "8px 12px" }}>
+                    <div style={{ fontSize: 12.5 }}>
+                      <strong>
+                        {aiOpt.savedKm > 0
+                          ? `Recommended order saves ~${aiOpt.savedKm} km (~${aiOpt.savedMinutes} min)`
+                          : "Remaining stops are already in the shortest order"}
+                      </strong>
+                      {aiOpt.orderedStops?.length > 0 && (
+                        <div className="help" style={{ marginTop: 3 }}>
+                          Suggested sequence: {aiOpt.orderedStops.map((s) => s.name).join(" → ")}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="card">
               <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
                 <div>
                   <div className="row-wrap">
                     <span className={`badge ${trip?.active ? "green" : "gray"}`}>{trip?.active ? "Trip Active" : "Trip Stopped"}</span>
+                    {trip?.active && (
+                      <span
+                        className={`badge ${
+                          gpsStatus === "live"
+                            ? "green"
+                            : gpsStatus === "denied" || gpsStatus === "unavailable"
+                            ? "red"
+                            : gpsStatus === "waiting"
+                            ? "amber"
+                            : "gray"
+                        }`}
+                      >
+                        {gpsStatus === "live"
+                          ? "GPS Live"
+                          : gpsStatus === "denied"
+                          ? "GPS Blocked"
+                          : gpsStatus === "unavailable"
+                          ? "No GPS"
+                          : gpsStatus === "waiting"
+                          ? "Finding GPS…"
+                          : "GPS Paused"}
+                      </span>
+                    )}
                     {vehicle?.backupFor && <span className="badge blue">Backup Vehicle Assigned</span>}
                   </div>
+                  {gpsError && (
+                    <div className="help" style={{ color: gpsStatus === "denied" ? "var(--danger)" : "var(--amber)", marginTop: 4 }}>
+                      {gpsError}
+                    </div>
+                  )}
+                  {trip?.active && gpsStatus === "live" && gpsMeta && (
+                    <div className="help tabular" style={{ marginTop: 4, color: "var(--live)" }}>
+                      Streaming live: {gpsMeta.lat.toFixed(5)}, {gpsMeta.lng.toFixed(5)}
+                      {gpsMeta.accuracyM != null ? ` · ±${gpsMeta.accuracyM}m` : ""}
+                      {gpsMeta.speedKmh != null && gpsMeta.speedKmh > 0.5 ? ` · ${gpsMeta.speedKmh} km/h` : ""}
+                      {` · ${gpsMeta.pings} update${gpsMeta.pings !== 1 ? "s" : ""}`}
+                    </div>
+                  )}
                   <h2 style={{ margin: "6px 0 2px", fontSize: 20 }}>{route.name}</h2>
                   <div className="help">{driver.name} ({driver.code}) · Vehicle <strong>{vehicle?.reg || "—"}</strong></div>
                 </div>
@@ -913,7 +1339,7 @@ export default function DriverView({
                       }}
                     />
                     <span className="switch-track" />
-                    <span>Share Live Location (30s)</span>
+                    <span>Share Continuous Live Location</span>
                   </label>
                   <label className="switch green">
                     <input
@@ -943,33 +1369,67 @@ export default function DriverView({
                     className="btn btn-secondary btn-sm"
                     disabled={!trip?.active}
                     onClick={async () => {
-                      const nextStop = stops.find((s) => (trip?.stopStatuses?.[s.id]?.status || "pending") === "pending") || stops[0];
-                      const lat = (nextStop?.lat || 12.93) + (Math.random() - 0.5) * 0.004;
-                      const lng = (nextStop?.lng || 77.58) + (Math.random() - 0.5) * 0.004;
-                      enqueueOrRun(
-                        `GPS ping ${route.id}`,
-                        (prev) => ({
+                      const sendCoords = async (lat, lng, sourceLabel) => {
+                        lastGpsSentRef.current = Date.now();
+                        setState((prev) => ({
                           ...prev,
                           trips: {
                             ...prev.trips,
                             [route.id]: {
-                              ...prev.trips[route.id],
+                              ...(prev.trips[route.id] || { stopStatuses: {} }),
+                              active: true,
+                              locationSharing: true,
                               lastLat: lat,
                               lastLng: lng,
-                              lastUpdated: Date.now(),
-                              progress: Math.min(0.95, (prev.trips[route.id].progress || 0) + 0.12)
+                              lastUpdated: Date.now()
                             }
                           }
-                        }),
-                        { type: "location", lat, lng }
-                      );
-                      if (!offline && backendConnected && getToken("driver")) {
-                        try {
-                          await driverApi.pingLocation({ lat, lng });
-                          addToast("Live GPS ping sent to backend.", "success");
-                        } catch (err) {
-                          handleDriverError(err, "GPS ping failed.");
+                        }));
+                        if (!offline && backendConnected && getToken("driver")) {
+                          try {
+                            await driverApi.pingLocation({ lat, lng });
+                            addToast(`${sourceLabel} sent live to map!`, "success");
+                          } catch (err) {
+                            handleDriverError(err, "GPS ping failed.");
+                          }
+                        } else {
+                          enqueueOrRun(`GPS ping ${route.id}`, (prev) => prev, { type: "location", lat, lng });
                         }
+                      };
+
+                      if (typeof navigator !== "undefined" && navigator.geolocation) {
+                        navigator.geolocation.getCurrentPosition(
+                          (pos) => {
+                            setGpsStatus("live");
+                            setGpsError("");
+                            sendCoords(pos.coords.latitude, pos.coords.longitude, "Live GPS location");
+                          },
+                          (err) => {
+                            if (err?.code === 1) {
+                              setGpsStatus("denied");
+                              setGpsError("Location permission denied. Allow location access in browser settings.");
+                            }
+                            const nextStop = stops.find((s) => (trip?.stopStatuses?.[s.id]?.status || "pending") === "pending") || stops[0];
+                            if (nextStop && Number.isFinite(Number(nextStop.lat)) && Number.isFinite(Number(nextStop.lng))) {
+                              sendCoords(
+                                Number(nextStop.lat) + (Math.random() - 0.5) * 0.002,
+                                Number(nextStop.lng) + (Math.random() - 0.5) * 0.002,
+                                "Estimated route location"
+                              );
+                            } else {
+                              addToast("Allow browser location permission so your live GPS pin appears on the map.", "warning");
+                            }
+                          },
+                          { enableHighAccuracy: true, timeout: 10_000, maximumAge: 5_000 }
+                        );
+                        return;
+                      }
+
+                      const nextStop = stops.find((s) => (trip?.stopStatuses?.[s.id]?.status || "pending") === "pending") || stops[0];
+                      if (nextStop && Number.isFinite(Number(nextStop.lat)) && Number.isFinite(Number(nextStop.lng))) {
+                        sendCoords(Number(nextStop.lat), Number(nextStop.lng), "Estimated route location");
+                      } else {
+                        addToast("GPS is unavailable in this browser.", "warning");
                       }
                     }}
                   >
@@ -1029,16 +1489,31 @@ export default function DriverView({
                             {st.needsConfirmation ? "confirm?" : st.status}
                           </span>
                         </div>
-                        <div className="stop-meta">{s.street} · {s.households} homes · Sched {s.scheduledTime} AM</div>
+                        <div className="stop-meta">{s.street} · {s.households} homes · Sched {fmtTime12(s.scheduledTime)}</div>
                         {st.note && (
                           <div style={{ fontSize: 12.5, color: st.status === "delayed" ? "var(--amber)" : "var(--info)", marginTop: 4 }}>
                             {st.status === "delayed" ? "Delay: " : "Geofence: "}{st.note}
+                          </div>
+                        )}
+                        {(st.qrCode || st.proofPhoto) && (
+                          <div className="row-wrap" style={{ marginTop: 6, gap: 8 }}>
+                            {st.qrCode && <span className="badge green" style={{ fontSize: 10.5 }}>QR: {st.qrCode}</span>}
+                            {st.proofPhoto && <img src={st.proofPhoto} alt="Stop proof" className="thumb" style={{ width: 42, height: 42 }} />}
                           </div>
                         )}
                         <div className="stop-actions">
                           {st.status !== "completed" ? (
                             <>
                               <button className="btn btn-primary btn-sm" onClick={() => markDone(s)}><CheckIcon /> Mark Done</button>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  setProofForm({ qrCode: "", proofPhoto: null });
+                                  setProofTarget(s);
+                                }}
+                              >
+                                <CameraIcon /> Done + Proof
+                              </button>
                               <button className="btn btn-amber btn-sm" onClick={() => setDelayTarget(s)}><ClockIcon /> Report Delay</button>
                             </>
                           ) : st.needsConfirmation ? (
@@ -1159,6 +1634,34 @@ export default function DriverView({
         <Modal title={`Report Delay · ${delayTarget.name}`} onClose={() => setDelayTarget(null)}>
           <form className="stack-sm" onSubmit={handleSaveDelay}>
             <div className="field">
+              <label>Quick Note (optional — AI suggests reason & delay)</label>
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  className="input"
+                  placeholder="e.g. punctured tyre, heavy rain, road digging..."
+                  value={aiDelayNote}
+                  onChange={(e) => setAiDelayNote(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={!backendConnected || !aiDelayNote.trim()}
+                  onClick={async () => {
+                    try {
+                      const res = await aiApi.driverSuggestDelay(aiDelayNote.trim());
+                      if (res.data?.reason) setDelayReason(res.data.reason);
+                      if (res.data?.delayMinutes) setDelayMinutes(res.data.delayMinutes);
+                      addToast(`AI suggested: ${res.data.reason} (+${res.data.delayMinutes}m)`, "success");
+                    } catch (err) {
+                      addToast(err.message || "AI suggestion unavailable.", "warning");
+                    }
+                  }}
+                >
+                  ✨ Suggest
+                </button>
+              </div>
+            </div>
+            <div className="field">
               <label>Reason</label>
               <select className="select" value={delayReason} onChange={(e) => setDelayReason(e.target.value)}>
                 <option>Traffic congestion</option>
@@ -1173,6 +1676,131 @@ export default function DriverView({
               <input type="number" min={5} max={180} className="input tabular" value={delayMinutes} onChange={(e) => setDelayMinutes(e.target.value)} required />
             </div>
             <button type="submit" className="btn btn-amber btn-lg">Save Delay Status</button>
+          </form>
+        </Modal>
+      )}
+
+      {proofTarget && (
+        <Modal title={`Proof of Collection · ${proofTarget.name}`} onClose={() => setProofTarget(null)}>
+          <form
+            className="stack-sm"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await markDone(proofTarget, proofForm);
+              setProofTarget(null);
+            }}
+          >
+            <div className="field">
+              <label>Stop QR Code (optional)</label>
+              <input
+                className="input tabular"
+                placeholder="Scan or type QR code e.g. STOP-A14"
+                value={proofForm.qrCode}
+                onChange={(e) => setProofForm((f) => ({ ...f, qrCode: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label>Collection Proof Photo (optional)</label>
+              <label className="photo-drop">
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: "none" }}
+                  onChange={async (e) => {
+                    const url = await compressImageFile(e.target.files?.[0]);
+                    setProofForm((f) => ({ ...f, proofPhoto: url }));
+                  }}
+                />
+                {proofForm.proofPhoto ? (
+                  <img src={proofForm.proofPhoto} className="thumb-lg" alt="Proof preview" />
+                ) : (
+                  <>
+                    <CameraIcon />
+                    <div style={{ fontWeight: 600, fontSize: 13, marginTop: 3 }}>Take or upload proof photo</div>
+                  </>
+                )}
+              </label>
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg">Complete Stop with Proof</button>
+          </form>
+        </Modal>
+      )}
+
+      {showBlockModal && (
+        <Modal title="Report Blocked Road" onClose={() => setShowBlockModal(false)}>
+          <form className="stack-sm" onSubmit={handleSaveBlockReport}>
+            <div className="grid-2">
+              <div className="field">
+                <label>Nearest Stop</label>
+                <select className="select" value={blockForm.areaId} onChange={(e) => setBlockForm((f) => ({ ...f, areaId: e.target.value }))}>
+                  <option value="">General route area</option>
+                  {stops.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+              </div>
+              <div className="field">
+                <label>Severity</label>
+                <select className="select" value={blockForm.severity} onChange={(e) => setBlockForm((f) => ({ ...f, severity: e.target.value }))}>
+                  <option value="Low">Low — Passable slowly</option>
+                  <option value="Medium">Medium — Detour needed</option>
+                  <option value="High">High — Completely blocked</option>
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label>Reason / Landmark</label>
+              <textarea
+                className="textarea"
+                required
+                placeholder="e.g. Fallen tree, waterlogging, road digging..."
+                value={blockForm.reason}
+                onChange={(e) => setBlockForm((f) => ({ ...f, reason: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label>Photo (optional)</label>
+              <label className="photo-drop">
+                <input
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={async (e) => {
+                    const url = await compressImageFile(e.target.files?.[0]);
+                    setBlockForm((f) => ({ ...f, photo: url }));
+                  }}
+                />
+                {blockForm.photo ? <img src={blockForm.photo} className="thumb-lg" alt="Blocked road preview" /> : <><CameraIcon /><div style={{ fontWeight: 600, fontSize: 13, marginTop: 3 }}>Upload photo</div></>}
+              </label>
+            </div>
+            <button type="submit" className="btn btn-amber btn-lg">Publish Road Block Alert</button>
+          </form>
+        </Modal>
+      )}
+
+      {showProfileModal && (
+        <Modal title="Driver Profile & Change PIN" onClose={() => setShowProfileModal(false)}>
+          <form className="stack-sm" onSubmit={handleSaveProfile}>
+            <div className="field">
+              <label>Full Name</label>
+              <input className="input" value={profileForm.name} onChange={(e) => setProfileForm((f) => ({ ...f, name: e.target.value }))} required />
+            </div>
+            <div className="field">
+              <label>Mobile Number</label>
+              <input className="input tabular" value={profileForm.phone} onChange={(e) => setProfileForm((f) => ({ ...f, phone: e.target.value }))} required />
+            </div>
+            <div className="divider" style={{ margin: "4px 0" }} />
+            <div className="help">Leave PIN fields blank to keep your current PIN.</div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Current PIN</label>
+                <input type="password" maxLength={8} className="input tabular" value={profileForm.currentPin} onChange={(e) => setProfileForm((f) => ({ ...f, currentPin: e.target.value }))} />
+              </div>
+              <div className="field">
+                <label>New PIN (4–8 chars)</label>
+                <input type="password" maxLength={8} className="input tabular" value={profileForm.newPin} onChange={(e) => setProfileForm((f) => ({ ...f, newPin: e.target.value }))} />
+              </div>
+            </div>
+            <button type="submit" className="btn btn-primary btn-lg">Save Changes</button>
           </form>
         </Modal>
       )}

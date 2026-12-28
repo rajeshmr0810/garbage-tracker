@@ -1,17 +1,17 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertIcon, BellIcon, CalendarIcon, CameraIcon, DumpIcon, InstallIcon, MegaphoneIcon, PinIcon,
   PlusIcon, RefreshIcon, StarIcon, SwapIcon, ThumbDownIcon, ThumbUpIcon, TruckIcon
 } from "./Icons.jsx";
 import Modal from "./Modal.jsx";
 import WardMap from "./WardMap.jsx";
+import WasteGuideTab from "./WasteGuideTab.jsx";
+import { t } from "../data/i18n.js";
 import {
-  SLA_HOURS, appendAudit, compressImageFile, defaultWeek, fmtAgo, fmtClock, fmtClockSec,
+  SLA_HOURS, appendAudit, compressImageFile, defaultWeek, fmtAgo, fmtClock, fmtClockSec, fmtTime12,
   getComplaintSla, getRouteStops, nextCodeId, predictArrival, sortComplaintsBySla, todayISO
 } from "../data/seedData.js";
-import {
-  authApi, clearToken, getToken, publicApi, residentApi, setToken
-} from "../lib/api.js";
+import { aiApi, publicApi, residentApi } from "../lib/api.js";
 
 const RATING_FLAGS = ["On time", "Missed", "Incomplete pickup", "Spilled waste", "Polite crew"];
 
@@ -19,27 +19,29 @@ export default function ResidentView({
   state,
   setState,
   nowMs,
+  lang = "en",
   onRefresh,
   onToggleAutoLive,
   onInstallApp,
   canInstallPrompt,
   isInstalled,
   backendConnected,
-  onRefreshComplaints,
   addToast
 }) {
   const [complaintFilter, setComplaintFilter] = useState("All");
-  const [showOtpModal, setShowOtpModal] = useState(false);
+  const lastStopsAlertDayRef = useRef("");
+  const lastEveningAlertDayRef = useRef("");
   const [showComplaintModal, setShowComplaintModal] = useState(false);
   const [showPushModal, setShowPushModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
-  const [otpPhone, setOtpPhone] = useState("");
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState("");
-  const [devResidentOtp, setDevResidentOtp] = useState("");
+  const [aiPreview, setAiPreview] = useState(null);
+  const [aiBusy, setAiBusy] = useState(false);
 
   const [cForm, setCForm] = useState({
     areaId: state.selectedAreaId,
+    routeId: "",
+    areaName: "",
+    phone: state.session?.residentPhone || "",
     date: todayISO(),
     issueType: "Missed pickup",
     description: "",
@@ -63,6 +65,12 @@ export default function ResidentView({
   });
 
   const area = state.areas.find((a) => a.id === state.selectedAreaId) || state.areas[0] || null;
+
+  useEffect(() => {
+    if (!area?.id) return;
+    setOForm((f) => (f.areaId && state.areas.some((a) => a.id === f.areaId) ? f : { ...f, areaId: area.id }));
+    setRForm((f) => (f.areaId && state.areas.some((a) => a.id === f.areaId) ? f : { ...f, areaId: area.id }));
+  }, [area?.id, state.areas]);
   const route = area ? state.routes.find((r) => r.id === area.routeId) : null;
   const vehicle = route ? state.vehicles.find((v) => v.id === route.vehicleId) : null;
   const driver = route ? state.drivers.find((d) => d.id === route.driverId) : null;
@@ -73,130 +81,183 @@ export default function ResidentView({
     (n) => n.active && (n.ward === "All Wards" || (area && n.ward === area.ward))
   );
 
-  if (!area) {
-    return (
-      <div className="card" style={{ maxWidth: 640, margin: "28px auto", textAlign: "center", padding: 32 }}>
-        <div className="empty">
-          <TruckIcon size={32} />
-          <h4>No collection areas configured yet</h4>
-          <p>Sign in as <strong>Admin</strong> to add your fleet vehicles, drivers, routes, and collection areas. Once configured, residents can track live trucks, view schedules, and submit reports here.</p>
-        </div>
-        <p className="help" style={{ marginTop: 10 }}>
-          An administrator must configure fleet routes and collection areas at <code>/admin</code> first.
-        </p>
-      </div>
-    );
-  }
+  // Trigger browser/in-app alerts for 1-2 stops away & evening pickup reminder (deduped per day)
+  useEffect(() => {
+    if (!area || !state.pushPrefs?.enabled) return;
+    const today = todayISO();
+
+    if (
+      state.pushPrefs.stopsAwayAlert &&
+      eta &&
+      eta.state === "live" &&
+      eta.stopsAway > 0 &&
+      eta.stopsAway <= 2 &&
+      lastStopsAlertDayRef.current !== `${today}-${area.id}`
+    ) {
+      lastStopsAlertDayRef.current = `${today}-${area.id}`;
+      const msg = `${vehicle?.reg || "Collection truck"} is ${eta.stopsAway} stop(s) away from ${area.name}!`;
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+        try {
+          new Notification("CleanWard: Truck Almost Here!", { body: msg, icon: "/icon.svg" });
+        } catch {
+          // ignore
+        }
+      }
+      addToast(msg, "success");
+    }
+
+    if (
+      state.pushPrefs.eveningReminder &&
+      state.pushPrefs.eveningReminderTime &&
+      lastEveningAlertDayRef.current !== `${today}-${area.id}`
+    ) {
+      const now = new Date(nowMs);
+      const [hh, mm] = String(state.pushPrefs.eveningReminderTime).split(":").map(Number);
+      if (Number.isFinite(hh) && Number.isFinite(mm) && now.getHours() === hh && now.getMinutes() >= mm && now.getMinutes() <= mm + 5) {
+        lastEveningAlertDayRef.current = `${today}-${area.id}`;
+        const msg = `Evening reminder: Keep segregated waste ready for tomorrow's pickup at ${fmtTime12(area.scheduledTime)} (${area.name}).`;
+        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+          try {
+            new Notification("CleanWard: Tomorrow's Pickup Reminder", { body: msg, icon: "/icon.svg" });
+          } catch {
+            // ignore
+          }
+        }
+        addToast(msg, "success");
+      }
+    }
+  }, [area, eta, nowMs, state.pushPrefs, vehicle?.reg, addToast]);
 
   const tabs = [
-    { id: "today", label: "Today & ETA", icon: <TruckIcon /> },
-    { id: "schedule", label: "Schedule", icon: <CalendarIcon /> },
-    { id: "complaints", label: "Complaints", icon: <AlertIcon />, count: state.complaints.length },
-    { id: "overflow", label: "Overflow", icon: <DumpIcon /> },
-    { id: "rate", label: "Rate", icon: <StarIcon /> }
+    { id: "today", label: t(lang, "tabToday"), icon: <TruckIcon /> },
+    { id: "schedule", label: t(lang, "tabSchedule"), icon: <CalendarIcon /> },
+    { id: "complaints", label: t(lang, "tabComplaints"), icon: <AlertIcon />, count: state.complaints.length },
+    { id: "overflow", label: t(lang, "tabOverflow"), icon: <DumpIcon /> },
+    { id: "guide", label: t(lang, "tabGuide"), icon: <CalendarIcon /> },
+    { id: "rate", label: t(lang, "tabRate"), icon: <StarIcon /> }
   ];
 
   const openComplaintFlow = () => {
-    setCForm((f) => ({ ...f, areaId: area.id }));
-    if (!state.session.residentPhone || (backendConnected && !getToken("resident"))) {
-      setOtpSent(false);
-      setShowOtpModal(true);
-    } else {
-      setShowComplaintModal(true);
-    }
-  };
-
-  const handleSendOtp = async () => {
-    const digits = otpPhone.replace(/\D/g, "");
-    if (digits.length < 10) {
-      addToast("Enter a valid 10-digit mobile number.", "warning");
-      return;
-    }
-    setOtpPhone(digits);
-    if (backendConnected) {
-      try {
-        const res = await authApi.sendResidentOtp(digits);
-        setDevResidentOtp(res.data?.devOtp || "");
-        setOtpSent(true);
-        addToast(
-          res.data?.devOtp
-            ? "OTP generated! (Shown in modal for dev testing.)"
-            : "OTP sent. Check your messages or server log.",
-          "success"
-        );
-      } catch (err) {
-        addToast(err.message || "Failed to send OTP.", "danger");
-      }
-      return;
-    }
-    setOtpSent(true);
-  };
-
-  const handleVerifyOtp = async () => {
-    if (backendConnected) {
-      try {
-        const res = await authApi.verifyResidentOtp(otpPhone, otpCode.trim());
-        setToken("resident", res.data.token);
-        setState((prev) => ({
-          ...prev,
-          session: { ...prev.session, residentPhone: res.data.user?.phone || otpPhone }
-        }));
-        setShowOtpModal(false);
-        setShowComplaintModal(true);
-        addToast("Mobile number verified!", "success");
-        if (onRefreshComplaints) onRefreshComplaints();
-      } catch (err) {
-        addToast(err.message || "Invalid OTP code.", "danger");
-      }
-      return;
-    }
-    addToast("Backend connection required to verify OTP.", "warning");
-    setState((prev) => ({ ...prev, session: { ...prev.session, residentPhone: otpPhone } }));
-    setShowOtpModal(false);
+    const defaultRouteId = state.routes?.[0]?.id || "";
+    const defaultRoute = state.routes?.[0] || null;
+    setAiPreview(null);
+    setCForm((f) => ({
+      ...f,
+      areaId: area?.id || "",
+      routeId: f.routeId || defaultRouteId,
+      areaName: area ? "" : (f.areaName || defaultRoute?.ward || defaultRoute?.name || ""),
+      phone: f.phone || state.session?.residentPhone || ""
+    }));
     setShowComplaintModal(true);
-    addToast("Mobile number verified!", "success");
+  };
+
+  const handleAiClassifyComplaint = async () => {
+    const desc = cForm.description.trim();
+    if (desc.length < 4) {
+      addToast("Type a short description first so AI can classify it.", "warning");
+      return;
+    }
+    setAiBusy(true);
+    try {
+      const selectedRoute = cForm.routeId
+        ? state.routes.find((r) => r.id === cForm.routeId)
+        : state.routes?.[0] || null;
+      const res = await aiApi.classifyComplaint({
+        description: desc,
+        issueType: cForm.issueType,
+        areaId: area ? (cForm.areaId || area.id) : "",
+        routeId: area ? "" : (cForm.routeId || selectedRoute?.id || ""),
+        ward: area ? area.ward : (selectedRoute?.ward || cForm.areaName.trim() || "")
+      });
+      const data = res.data;
+      setAiPreview(data);
+      if (data?.suggestedIssueType) {
+        setCForm((f) => ({ ...f, issueType: data.suggestedIssueType }));
+      }
+      addToast(`AI classified as "${data.suggestedIssueType}" (${data.priority} priority).`, "success");
+    } catch (err) {
+      addToast(err.message || "AI classification unavailable right now.", "warning");
+    } finally {
+      setAiBusy(false);
+    }
   };
 
   const handleSubmitComplaint = async (e) => {
     e.preventDefault();
-    if (backendConnected && getToken("resident")) {
+    const selectedRoute = cForm.routeId
+      ? state.routes.find((r) => r.id === cForm.routeId)
+      : state.routes?.[0] || null;
+    const rawDigits = String(cForm.phone || "").replace(/\D/g, "");
+    if (rawDigits.length > 0 && rawDigits.length < 10) {
+      addToast("Please enter a valid 10-digit mobile number or leave it blank.", "warning");
+      return;
+    }
+    const cleanPhone = rawDigits.length > 10 ? rawDigits.slice(-10) : rawDigits;
+    const payload = {
+      areaId: area ? (cForm.areaId || area.id) : "",
+      routeId: area ? "" : (cForm.routeId || selectedRoute?.id || ""),
+      areaName: area
+        ? ""
+        : (cForm.areaName.trim() || selectedRoute?.ward || selectedRoute?.name || ""),
+      ward: area ? area.ward : (selectedRoute?.ward || cForm.areaName.trim() || ""),
+      phone: cleanPhone || undefined,
+      date: cForm.date,
+      issueType: cForm.issueType,
+      description: cForm.description.trim(),
+      photo: cForm.photo
+    };
+
+    if (!payload.areaId && !payload.routeId && !payload.areaName) {
+      addToast("Please select a route/area or enter your location.", "warning");
+      return;
+    }
+    if (payload.description.length < 5) {
+      addToast("Please enter a description of at least 5 characters.", "warning");
+      return;
+    }
+
+    if (backendConnected) {
       try {
-        const res = await residentApi.createComplaint({
-          areaId: cForm.areaId,
-          date: cForm.date,
-          issueType: cForm.issueType,
-          description: cForm.description.trim(),
-          photo: cForm.photo
-        });
+        const res = await residentApi.createComplaint(payload);
         const created = res.data;
         setState((prev) => ({
           ...prev,
           residentTab: "complaints",
+          session: cleanPhone ? { ...prev.session, residentPhone: cleanPhone } : prev.session,
           complaints: [created, ...prev.complaints.filter((c) => c.id !== created.id)]
         }));
-        setCForm({ areaId: area.id, date: todayISO(), issueType: "Missed pickup", description: "", photo: null });
+        setCForm({
+          areaId: area?.id || "",
+          routeId: selectedRoute?.id || "",
+          areaName: "",
+          phone: cleanPhone || "",
+          date: todayISO(),
+          issueType: "Missed pickup",
+          description: "",
+          photo: null
+        });
         setShowComplaintModal(false);
-        addToast(`Complaint ${created.id} submitted! 48h SLA timer started.`, "success");
+        setAiPreview(null);
+        addToast(`Complaint ${created.id} submitted! ${created.status === "Assigned" ? `AI auto-assigned to ${created.assignedTo}.` : `${created.slaHours || 48}h SLA timer started.`}`, "success");
       } catch (err) {
-        if (err.status === 401) {
-          clearToken("resident");
-          setShowComplaintModal(false);
-          setOtpSent(false);
-          setShowOtpModal(true);
-        }
         addToast(err.message || "Could not submit complaint.", "danger");
       }
       return;
     }
     const id = nextCodeId(state.complaints, "CMP", 2043);
+    const targetArea = payload.areaId ? state.areas.find((a) => a.id === payload.areaId) : null;
     const newItem = {
       id,
-      areaId: cForm.areaId,
-      phone: state.session.residentPhone,
-      date: cForm.date,
-      issueType: cForm.issueType,
-      description: cForm.description.trim(),
-      photo: cForm.photo,
+      areaId: payload.areaId,
+      routeId: payload.routeId,
+      areaName: targetArea ? `${targetArea.ward} · ${targetArea.name}` : payload.areaName,
+      ward: targetArea?.ward || payload.ward || "General",
+      phone: cleanPhone,
+      phoneMasked: cleanPhone ? `****${cleanPhone.slice(-4)}` : "",
+      date: payload.date,
+      issueType: payload.issueType,
+      description: payload.description,
+      photo: payload.photo,
       status: "Open",
       assignedTo: "",
       adminNote: "",
@@ -209,16 +270,26 @@ export default function ResidentView({
     setState((prev) => ({
       ...prev,
       residentTab: "complaints",
+      session: cleanPhone ? { ...prev.session, residentPhone: cleanPhone } : prev.session,
       complaints: [newItem, ...prev.complaints],
       auditLog: appendAudit(prev, {
-        actor: `Resident · ****${String(state.session.residentPhone).slice(-4)}`,
+        actor: cleanPhone ? `Resident · ****${cleanPhone.slice(-4)}` : "Resident",
         role: "resident",
         category: "Complaint",
         target: id,
-        detail: `Filed ${cForm.issueType} (${SLA_HOURS}h SLA started)`
+        detail: `Filed ${cForm.issueType} (${newItem.areaName} · ${SLA_HOURS}h SLA started)`
       })
     }));
-    setCForm({ areaId: area.id, date: todayISO(), issueType: "Missed pickup", description: "", photo: null });
+    setCForm({
+      areaId: area?.id || "",
+      routeId: selectedRoute?.id || "",
+      areaName: "",
+      phone: cleanPhone || "",
+      date: todayISO(),
+      issueType: "Missed pickup",
+      description: "",
+      photo: null
+    });
     setShowComplaintModal(false);
     addToast(`Complaint ${id} submitted! 48h SLA timer started.`, "success");
   };
@@ -315,7 +386,10 @@ export default function ResidentView({
         enabled: nextEnabled,
         arrival: nextPrefs.arrival,
         delay: nextPrefs.delay,
-        holiday: nextPrefs.holiday
+        holiday: nextPrefs.holiday,
+        stopsAwayAlert: nextPrefs.stopsAwayAlert,
+        eveningReminder: nextPrefs.eveningReminder,
+        eveningReminderTime: nextPrefs.eveningReminderTime
       }).catch(() => {});
     }
     if (nextEnabled) {
@@ -357,9 +431,13 @@ export default function ResidentView({
   const handleCaptureGps = () => {
     const target = state.areas.find((a) => a.id === oForm.areaId) || area;
     const useFallback = (msg) => {
+      if (!target) {
+        addToast("GPS unavailable and no collection area is configured yet.", "warning");
+        return;
+      }
       const gps = {
-        lat: target.lat + (Math.random() - 0.5) * 0.0022,
-        lng: target.lng + (Math.random() - 0.5) * 0.0022
+        lat: Number(target.lat) + (Math.random() - 0.5) * 0.0022,
+        lng: Number(target.lng) + (Math.random() - 0.5) * 0.0022
       };
       setOForm((f) => ({ ...f, gps }));
       addToast(msg, "warning");
@@ -384,6 +462,10 @@ export default function ResidentView({
   const handleSubmitOverflow = async (e) => {
     e.preventDefault();
     const target = state.areas.find((a) => a.id === oForm.areaId) || area;
+    if (!target) {
+      addToast("No collection area is configured yet. Please use File Complaint instead.", "warning");
+      return;
+    }
     const gps = oForm.gps || { lat: target.lat, lng: target.lng };
     if (backendConnected) {
       try {
@@ -394,14 +476,15 @@ export default function ResidentView({
           description: oForm.description.trim(),
           lat: gps.lat,
           lng: gps.lng,
-          photo: oForm.photo
+          photo: oForm.photo,
+          reporterPhone: state.session?.residentPhone || undefined
         });
         const created = res.data;
         setState((prev) => ({
           ...prev,
           overflowReports: [created, ...prev.overflowReports.filter((r) => r.id !== created.id)]
         }));
-        setOForm({ areaId: area.id, category: "Overflowing bin", severity: "Medium", description: "", gps: null, photo: null });
+        setOForm({ areaId: area?.id || "", category: "Overflowing bin", severity: "Medium", description: "", gps: null, photo: null });
         addToast(`Overflow report ${created.id} posted anonymously.`, "success");
       } catch (err) {
         addToast(err.message || "Could not post overflow report.", "danger");
@@ -428,7 +511,7 @@ export default function ResidentView({
         ...prev.overflowReports
       ]
     }));
-    setOForm({ areaId: area.id, category: "Overflowing bin", severity: "Medium", description: "", gps: null, photo: null });
+    setOForm({ areaId: area?.id || "", category: "Overflowing bin", severity: "Medium", description: "", gps: null, photo: null });
     addToast(`Overflow report ${id} posted anonymously.`, "success");
   };
 
@@ -503,11 +586,11 @@ export default function ResidentView({
   };
 
   const heroClass =
-    eta.state === "delayed"
+    eta?.state === "delayed"
       ? "delayed"
-      : eta.state === "completed"
+      : eta?.state === "completed"
       ? "completed"
-      : eta.state === "stale"
+      : eta?.state === "stale"
       ? "stale"
       : "";
 
@@ -519,15 +602,24 @@ export default function ResidentView({
     }),
     nowMs
   );
-  const myTodayConfirmation = (state.pickupConfirmations || []).find(
-    (pc) => pc.areaId === area.id && pc.date === todayISO()
-  );
-  const stopStateForArea = trip?.stopStatuses?.[area.id] || { status: "pending" };
+  const myTodayConfirmation = area
+    ? (state.pickupConfirmations || []).find(
+        (pc) => pc.areaId === area.id && pc.date === todayISO()
+      )
+    : null;
+  const stopStateForArea = (area && trip?.stopStatuses?.[area.id]) || { status: "pending" };
   const areaCompleted = stopStateForArea.status === "completed";
-  const week = state.weeklySchedule[area.id] || defaultWeek(area.scheduledTime);
+  const week = area ? (state.weeklySchedule[area.id] || defaultWeek(area.scheduledTime)) : [];
   const avgRating = state.ratings.length
     ? (state.ratings.reduce((s, r) => s + r.stars, 0) / state.ratings.length).toFixed(1)
     : "—";
+
+  const openAdminPortal = () => {
+    if (typeof window !== "undefined") {
+      window.history.pushState({}, "", "/admin");
+    }
+    setState((p) => ({ ...p, role: "admin" }));
+  };
 
   return (
     <>
@@ -549,52 +641,50 @@ export default function ResidentView({
           <button className="btn btn-secondary btn-sm" onClick={onToggleAutoLive}>
             {state.autoLive ? "Pause Live" : "Resume Live"}
           </button>
-          {state.session.residentPhone ? (
-            <span className="badge green">OTP Verified · {state.session.residentPhone.slice(-4)}</span>
-          ) : (
-            <span className="badge gray">Public Schedule · No login</span>
-          )}
+          <span className="badge green">Public Access · No OTP</span>
         </div>
       </div>
 
-      <div className="area-picker">
-        <div className="area-picker-left">
-          <div className="pin-icon"><PinIcon /></div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "var(--text-muted)", letterSpacing: ".04em" }}>
-              Your Collection Area
+      {area && (
+        <div className="area-picker">
+          <div className="area-picker-left">
+            <div className="pin-icon"><PinIcon /></div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", color: "var(--text-muted)", letterSpacing: ".04em" }}>
+                Your Collection Area
+              </div>
+              <select
+                className="select"
+                style={{ border: 0, padding: "2px 0", fontWeight: 700, fontSize: 15, minHeight: "auto", background: "transparent" }}
+                value={area.id}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setState((p) => ({ ...p, selectedAreaId: nextId }));
+                  if (backendConnected) {
+                    publicApi.areaSchedule(nextId).then((res) => {
+                      if (res.data?.weeklySchedule) {
+                        setState((p) => ({
+                          ...p,
+                          weeklySchedule: { ...p.weeklySchedule, [nextId]: res.data.weeklySchedule }
+                        }));
+                      }
+                    }).catch(() => {});
+                  }
+                }}
+                aria-label="Select your area"
+              >
+                {state.areas.map((a) => (
+                  <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>
+                ))}
+              </select>
             </div>
-            <select
-              className="select"
-              style={{ border: 0, padding: "2px 0", fontWeight: 700, fontSize: 15, minHeight: "auto", background: "transparent" }}
-              value={area.id}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setState((p) => ({ ...p, selectedAreaId: nextId }));
-                if (backendConnected) {
-                  publicApi.areaSchedule(nextId).then((res) => {
-                    if (res.data?.weeklySchedule) {
-                      setState((p) => ({
-                        ...p,
-                        weeklySchedule: { ...p.weeklySchedule, [nextId]: res.data.weeklySchedule }
-                      }));
-                    }
-                  }).catch(() => {});
-                }
-              }}
-              aria-label="Select your area"
-            >
-              {state.areas.map((a) => (
-                <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>
-              ))}
-            </select>
+          </div>
+          <div className="row-wrap">
+            <span className="badge blue">{route?.name || "Unassigned"}</span>
+            <span className="badge gray tabular">Sched {fmtTime12(area.scheduledTime)}</span>
           </div>
         </div>
-        <div className="row-wrap">
-          <span className="badge blue">{route?.name || "Unassigned"}</span>
-          <span className="badge gray tabular">Sched {area.scheduledTime} AM</span>
-        </div>
-      </div>
+      )}
 
       {wardNotices.length > 0 && (
         <div className="stack-sm" style={{ marginBottom: 16 }}>
@@ -613,7 +703,87 @@ export default function ResidentView({
         </div>
       )}
 
-      {state.residentTab === "today" && (
+      {state.residentTab === "today" && !area && (
+        <div className="stack">
+          <div className="card">
+            <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div className="row" style={{ gap: 12, alignItems: "flex-start" }}>
+                <span className="badge amber" style={{ padding: "8px 10px" }}><TruckIcon size={18} /></span>
+                <div>
+                  <h3 className="card-title" style={{ margin: 0 }}>
+                    {(state.routes || []).length > 0
+                      ? "Routes Created — Collection Stops Pending"
+                      : "Live Map Ready — Collection Areas Pending"}
+                  </h3>
+                  <p className="card-sub" style={{ marginTop: 4 }}>
+                    {(state.routes || []).length > 0
+                      ? "Your municipality has registered the route(s) below. You can file a complaint, report overflow, or explore the map right now. Once stops are pinned in Admin → Areas & Setup, live street-level ETAs appear here."
+                      : "Explore the overall map, file a complaint, or check the waste guide right away. Once routes and stops are added at /admin, live truck ETAs appear here."}
+                  </p>
+                </div>
+              </div>
+              <div className="row-wrap" style={{ gap: 8 }}>
+                <button type="button" className="btn btn-danger-soft btn-sm" onClick={openComplaintFlow}>
+                  <AlertIcon /> File Complaint
+                </button>
+                <button type="button" className="btn btn-primary btn-sm" onClick={openAdminPortal}>
+                  Open Admin Portal
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {(state.routes || []).length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <div>
+                  <h3 className="card-title">Configured Collection Routes</h3>
+                  <p className="card-sub">
+                    {state.routes.length} route{state.routes.length !== 1 ? "s" : ""} registered · Add stops to enable live ETA tracking
+                  </p>
+                </div>
+              </div>
+              <div className="grid-2">
+                {state.routes.map((r) => {
+                  const veh = (state.vehicles || []).find((v) => v.id === r.vehicleId);
+                  const drv = (state.drivers || []).find((d) => d.id === r.driverId);
+                  const tr = state.trips?.[r.id];
+                  const hierarchy = [r.stateName, r.district, r.taluk, r.wardNumber, r.locality]
+                    .filter(Boolean)
+                    .join(" › ");
+                  return (
+                    <div key={r.id} className="card compact" style={{ background: "var(--surface-muted)" }}>
+                      <div className="between">
+                        <strong>{r.name}</strong>
+                        <span className={`badge ${tr?.active ? "green" : "gray"}`}>
+                          {tr?.active ? "Live Trip" : "Scheduled"}
+                        </span>
+                      </div>
+                      <div className="help" style={{ marginTop: 4 }}>{hierarchy || r.ward || "Area not specified"}</div>
+                      <div className="help tabular" style={{ marginTop: 6 }}>
+                        Start: <strong>{r.startScheduled || "—"}</strong>
+                        {veh ? <> · Vehicle: <strong>{veh.reg}</strong></> : null}
+                        {drv ? <> · Driver: <strong>{drv.name}</strong></> : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <WardMap
+            state={state}
+            showOverflow
+            sizeClass="tall"
+            title="Overall Collection Map"
+            nowMs={nowMs}
+            onRefresh={onRefresh}
+          />
+        </div>
+      )}
+
+      {state.residentTab === "today" && area && (
         <div className="grid-asymmetric">
           <div className="stack">
             <section className={`eta-hero ${heroClass}`}>
@@ -754,7 +924,7 @@ export default function ResidentView({
               <div className="card-header">
                 <div>
                   <h3 className="card-title">Route Stop Order</h3>
-                  <p className="card-sub">ETA from live GPS + street order · Updates every 30s</p>
+                  <p className="card-sub">ETA from continuous live GPS + street order</p>
                 </div>
                 <span className="badge gray tabular">{fmtClockSec(trip?.lastUpdated)}</span>
               </div>
@@ -815,32 +985,46 @@ export default function ResidentView({
       )}
 
       {state.residentTab === "schedule" && (
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h3 className="card-title">Weekly Collection Timetable</h3>
-              <p className="card-sub">{area.ward} · {area.name} ({area.street})</p>
-            </div>
-            <span className="badge green">Regular Morning Slot</span>
-          </div>
-          <div className="week-grid">
-            {week.map((d) => (
-              <div key={d.day} className={`day-cell ${d.status === "Today" ? "today" : d.status === "Cancelled" ? "holiday" : ""}`}>
-                <div className="day-name">{d.day}</div>
-                <div className="day-type">{d.type}</div>
-                <div className="day-time tabular">{d.time}{d.time !== "—" ? " AM" : ""}</div>
-                <div>
-                  <span
-                    className={`badge ${d.status === "Completed" ? "green" : d.status === "Today" ? "blue" : d.status === "Cancelled" ? "amber" : "gray"}`}
-                    style={{ fontSize: 10.5, padding: "2px 6px" }}
-                  >
-                    {d.status}
-                  </span>
-                </div>
+        area ? (
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h3 className="card-title">Weekly Collection Timetable</h3>
+                <p className="card-sub">{area.ward} · {area.name} ({area.street})</p>
               </div>
-            ))}
+              <span className="badge green">Regular Morning Slot</span>
+            </div>
+            <div className="week-grid">
+              {week.map((d) => (
+                <div key={d.day} className={`day-cell ${d.status === "Today" ? "today" : d.status === "Cancelled" ? "holiday" : ""}`}>
+                  <div className="day-name">{d.day}</div>
+                  <div className="day-type">{d.type}</div>
+                  <div className="day-time tabular">{d.time !== "—" ? fmtTime12(d.time) : "—"}</div>
+                  <div>
+                    <span
+                      className={`badge ${d.status === "Completed" ? "green" : d.status === "Today" ? "blue" : d.status === "Cancelled" ? "amber" : "gray"}`}
+                      style={{ fontSize: 10.5, padding: "2px 6px" }}
+                    >
+                      {d.status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="card empty">
+            <CalendarIcon size={28} />
+            <h4>No stop schedules mapped yet</h4>
+            <p>Once collection stops are added to a route at <code>/admin</code>, the weekly timetable will appear here.</p>
+            {(state.routes || []).length > 0 && (
+              <div className="help" style={{ marginTop: 8 }}>
+                Registered route start time(s):{" "}
+                {state.routes.map((r) => `${r.name} (${r.startScheduled || "—"})`).join(" · ")}
+              </div>
+            )}
+          </div>
+        )
       )}
 
       {state.residentTab === "complaints" && (
@@ -849,7 +1033,7 @@ export default function ResidentView({
             <div className="between" style={{ flexWrap: "wrap", gap: 12 }}>
               <div>
                 <h3 className="card-title">Missed-Pickup Complaints</h3>
-                <p className="card-sub">Phone OTP required to file. Track status: Open → Assigned → Resolved.</p>
+                <p className="card-sub">No OTP required. Track status: Open → Assigned → Resolved.</p>
               </div>
               <button className="btn btn-primary" onClick={openComplaintFlow}>
                 <PlusIcon /> Report Missed Pickup
@@ -890,9 +1074,19 @@ export default function ResidentView({
                         <span className={`badge tabular ${sla.overdue ? "red" : sla.urgent ? "amber" : sla.closed ? (sla.met ? "green" : "red") : "blue"}`}>
                           SLA: {sla.label}
                         </span>
+                        {c.aiTriage?.priority && (
+                          <span className={`badge ${c.aiTriage.priority === "High" ? "red" : c.aiTriage.priority === "Medium" ? "amber" : "gray"}`} style={{ fontSize: 10.5 }}>
+                            AI: {c.aiTriage.priority} Priority
+                          </span>
+                        )}
+                        {c.aiTriage?.autoAssigned && (
+                          <span className="badge green" style={{ fontSize: 10.5 }}>
+                            AI Auto-Assigned
+                          </span>
+                        )}
                       </div>
                       <div className="help" style={{ marginTop: 3 }}>
-                        {ca ? `${ca.ward} · ${ca.name}` : "Unknown"} · Filed {fmtAgo(c.createdAt, nowMs)} · Date {c.date}
+                        {ca ? `${ca.ward} · ${ca.name}` : (c.areaName || c.ward || "General Area")} · Filed {fmtAgo(c.createdAt, nowMs)} · Date {c.date}
                       </div>
                     </div>
                     {c.photo && <img src={c.photo} alt="Complaint evidence" className="thumb" />}
@@ -930,8 +1124,12 @@ export default function ResidentView({
               <div className="grid-2">
                 <div className="field">
                   <label>Locality</label>
-                  <select className="select" value={oForm.areaId} onChange={(e) => setOForm((f) => ({ ...f, areaId: e.target.value }))}>
-                    {state.areas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  <select className="select" value={oForm.areaId} onChange={(e) => setOForm((f) => ({ ...f, areaId: e.target.value }))} disabled={state.areas.length === 0}>
+                    {state.areas.length === 0 ? (
+                      <option value="">No areas configured yet</option>
+                    ) : (
+                      state.areas.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)
+                    )}
                   </select>
                 </div>
                 <div className="field">
@@ -940,7 +1138,9 @@ export default function ResidentView({
                     <option>Overflowing bin</option>
                     <option>Roadside dumping</option>
                     <option>Construction debris</option>
+                    <option>Mixed waste pile</option>
                     <option>Dead animal / hazard</option>
+                    <option>Other</option>
                   </select>
                 </div>
               </div>
@@ -954,7 +1154,7 @@ export default function ResidentView({
               </div>
               <div className="field">
                 <label>Description</label>
-                <textarea className="textarea" required value={oForm.description} onChange={(e) => setOForm((f) => ({ ...f, description: e.target.value }))} placeholder="Describe landmark or bin status..." />
+                <textarea className="textarea" required minLength={4} value={oForm.description} onChange={(e) => setOForm((f) => ({ ...f, description: e.target.value }))} placeholder="Describe landmark or bin status..." />
               </div>
               <div className="field">
                 <label>GPS Location (with your permission)</label>
@@ -994,7 +1194,9 @@ export default function ResidentView({
                   {oForm.photo ? <img src={oForm.photo} className="thumb-lg" alt="Overflow preview" /> : <><CameraIcon /><div style={{ fontWeight: 600, fontSize: 13.5, marginTop: 4 }}>Upload photo</div></>}
                 </label>
               </div>
-              <button type="submit" className="btn btn-primary btn-lg">Submit Anonymous Report</button>
+              <button type="submit" className="btn btn-primary btn-lg" disabled={state.areas.length === 0}>
+                {state.areas.length === 0 ? "Areas Pending Setup" : "Submit Anonymous Report"}
+              </button>
             </form>
           </div>
           <div className="stack">
@@ -1009,6 +1211,15 @@ export default function ResidentView({
                         <strong className="tabular">{r.id}</strong>
                         <span className={`badge ${r.severity === "High" ? "red" : "amber"}`}>{r.severity}</span>
                         <span className={`badge ${r.status === "Resolved" ? "green" : "blue"}`}>{r.status}</span>
+                        {r.aiTriage?.status && (
+                          <span className={`badge ${r.aiTriage.status === "ai_flagged" || r.aiTriage.status === "detected" ? "amber" : r.aiTriage.status === "ai_checked" ? "green" : "gray"}`} style={{ fontSize: 10.5 }}>
+                            {r.aiTriage.status === "ai_flagged" || r.aiTriage.status === "detected"
+                              ? "AI Flagged"
+                              : r.aiTriage.status === "ai_checked"
+                              ? "AI Checked"
+                              : "Manual Review"}
+                          </span>
+                        )}
                       </div>
                       <span className="help">{fmtAgo(r.createdAt, nowMs)}</span>
                     </div>
@@ -1016,8 +1227,15 @@ export default function ResidentView({
                       {r.category} · {state.areas.find((a) => a.id === r.areaId)?.name || ""}
                     </div>
                     <p className="help" style={{ margin: "3px 0 8px" }}>{r.description}</p>
+                    {r.aiTriage?.nearbyDuplicate && (
+                      <div className="help" style={{ color: "var(--amber)", marginBottom: 6, fontSize: 12 }}>
+                        ✨ AI Cluster Alert: Similar report <strong>{r.aiTriage.nearbyDuplicate.id}</strong> is {r.aiTriage.nearbyDuplicate.distanceMeters}m away.
+                      </div>
+                    )}
                     <div className="between">
-                      <span className="help tabular">GPS {r.lat.toFixed(4)}, {r.lng.toFixed(4)} · Reporter hidden</span>
+                      <span className="help tabular">
+                        GPS {Number.isFinite(Number(r.lat)) ? Number(r.lat).toFixed(4) : "—"}, {Number.isFinite(Number(r.lng)) ? Number(r.lng).toFixed(4) : "—"} · Reporter hidden
+                      </span>
                       <button className="btn btn-secondary btn-sm" onClick={() => handleConfirmOverflow(r.id)}>👍 Me too ({r.confirmations})</button>
                     </div>
                   </div>
@@ -1026,6 +1244,16 @@ export default function ResidentView({
             </div>
           </div>
         </div>
+      )}
+
+      {state.residentTab === "guide" && (
+        <WasteGuideTab
+          state={state}
+          area={area}
+          backendConnected={backendConnected}
+          nowMs={nowMs}
+          addToast={addToast}
+        />
       )}
 
       {state.residentTab === "rate" && (
@@ -1040,8 +1268,12 @@ export default function ResidentView({
             <form className="stack-sm" onSubmit={handleSubmitRating}>
               <div className="field">
                 <label>Area</label>
-                <select className="select" value={rForm.areaId} onChange={(e) => setRForm((f) => ({ ...f, areaId: e.target.value }))}>
-                  {state.areas.map((a) => <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>)}
+                <select className="select" value={rForm.areaId} onChange={(e) => setRForm((f) => ({ ...f, areaId: e.target.value }))} disabled={state.areas.length === 0}>
+                  {state.areas.length === 0 ? (
+                    <option value="">No areas configured yet</option>
+                  ) : (
+                    state.areas.map((a) => <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>)
+                  )}
                 </select>
               </div>
               <div className="field">
@@ -1064,7 +1296,9 @@ export default function ResidentView({
                 <label>Comments (optional)</label>
                 <textarea className="textarea" value={rForm.comment} onChange={(e) => setRForm((f) => ({ ...f, comment: e.target.value }))} placeholder="Share feedback..." />
               </div>
-              <button type="submit" className="btn btn-primary btn-lg">Submit Feedback</button>
+              <button type="submit" className="btn btn-primary btn-lg" disabled={state.areas.length === 0}>
+                {state.areas.length === 0 ? "Areas Pending Setup" : "Submit Feedback"}
+              </button>
             </form>
           </div>
           <div className="card">
@@ -1088,77 +1322,79 @@ export default function ResidentView({
         </div>
       )}
 
-      {showOtpModal && (
-        <Modal title="Verify Mobile Number (OTP)" onClose={() => setShowOtpModal(false)}>
-          <div className="stack-sm">
-            <p className="card-sub" style={{ margin: 0 }}>
-              Schedules are public. Filing a missed-pickup complaint requires phone OTP verification.
-            </p>
-            <div className="field">
-              <label>10-digit Mobile Number</label>
-              <div className="row">
-                <span className="badge gray" style={{ padding: "10px 11px" }}>+91</span>
-                <input type="tel" maxLength={10} className="input tabular" value={otpPhone} onChange={(e) => setOtpPhone(e.target.value)} />
-              </div>
-            </div>
-            <button type="button" className="btn btn-secondary" onClick={handleSendOtp}>Send OTP</button>
-            {otpSent && (
-              <>
-                {devResidentOtp && (
-                  <div className="notice success" style={{ padding: "8px 12px" }}>
-                    <div style={{ flex: 1 }}>
-                      <p style={{ margin: 0 }}>
-                        <strong>Dev Mode OTP:</strong>{" "}
-                        <code className="tabular" style={{ fontSize: 15, fontWeight: 800 }}>{devResidentOtp}</code>
-                      </p>
-                    </div>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setOtpCode(devResidentOtp)}>
-                      Auto-fill
-                    </button>
-                  </div>
-                )}
-                <div className="field">
-                  <label>Enter 6-digit OTP</label>
-                  <input type="text" maxLength={6} className="input tabular" placeholder="6-digit code" value={otpCode} onChange={(e) => setOtpCode(e.target.value)} />
-                </div>
-                <button type="button" className="btn btn-primary btn-lg" onClick={handleVerifyOtp}>Verify & Continue</button>
-              </>
-            )}
-          </div>
-        </Modal>
-      )}
-
       {showComplaintModal && (
         <Modal title="Report Missed Pickup" onClose={() => setShowComplaintModal(false)}>
           <form className="stack-sm" onSubmit={handleSubmitComplaint}>
-            <div className="notice success" style={{ padding: "8px 12px" }}>
-              <p>
-                Verified mobile: <strong>+91 {state.session.residentPhone}</strong> ·{" "}
-                <button
-                  type="button"
-                  style={{ background: "none", border: 0, color: "var(--primary)", textDecoration: "underline", padding: 0 }}
-                  onClick={() => {
-                    clearToken("resident");
-                    setState((p) => ({ ...p, session: { ...p.session, residentPhone: null } }));
-                    setShowComplaintModal(false);
-                  }}
-                >
-                  Change
-                </button>
-              </p>
+            <div className="field">
+              <label>Mobile Number (optional — for updates only, no OTP needed)</label>
+              <div className="row">
+                <span className="badge gray" style={{ padding: "10px 11px" }}>+91</span>
+                <input
+                  type="tel"
+                  maxLength={10}
+                  className="input tabular"
+                  placeholder="Optional 10-digit mobile number"
+                  value={cForm.phone || ""}
+                  onChange={(e) => setCForm((f) => ({ ...f, phone: e.target.value.replace(/\D/g, "") }))}
+                />
+              </div>
             </div>
             <div className="grid-2">
-              <div className="field">
-                <label>Area / Locality</label>
-                <select className="select" value={cForm.areaId} onChange={(e) => setCForm((f) => ({ ...f, areaId: e.target.value }))}>
-                  {state.areas.map((a) => <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>)}
-                </select>
-              </div>
+              {state.areas.length > 0 ? (
+                <div className="field">
+                  <label>Area / Locality</label>
+                  <select className="select" value={cForm.areaId} onChange={(e) => setCForm((f) => ({ ...f, areaId: e.target.value }))}>
+                    {state.areas.map((a) => <option key={a.id} value={a.id}>{a.ward} — {a.name}</option>)}
+                  </select>
+                </div>
+              ) : state.routes.length > 0 ? (
+                <div className="field">
+                  <label>Route / Ward</label>
+                  <select
+                    className="select"
+                    value={cForm.routeId || state.routes[0]?.id || ""}
+                    onChange={(e) => {
+                      const nextRoute = state.routes.find((r) => r.id === e.target.value);
+                      setCForm((f) => ({
+                        ...f,
+                        routeId: e.target.value,
+                        areaName: nextRoute?.ward || nextRoute?.name || f.areaName
+                      }));
+                    }}
+                  >
+                    {state.routes.map((r) => (
+                      <option key={r.id} value={r.id}>{r.ward || r.name} — {r.name}</option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="field">
+                  <label>Area / Ward / Location</label>
+                  <input
+                    className="input"
+                    required
+                    placeholder="e.g. Ward 29, Jannapura, Bhadravathi"
+                    value={cForm.areaName}
+                    onChange={(e) => setCForm((f) => ({ ...f, areaName: e.target.value }))}
+                  />
+                </div>
+              )}
               <div className="field">
                 <label>Missed Date</label>
                 <input type="date" className="input" value={cForm.date} onChange={(e) => setCForm((f) => ({ ...f, date: e.target.value }))} required />
               </div>
             </div>
+            {state.areas.length === 0 && state.routes.length > 0 && (
+              <div className="field">
+                <label>Street / Locality Details (optional)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Jannapura Main Road, near bus stand"
+                  value={cForm.areaName}
+                  onChange={(e) => setCForm((f) => ({ ...f, areaName: e.target.value }))}
+                />
+              </div>
+            )}
             <div className="field">
               <label>Issue Type</label>
               <select className="select" value={cForm.issueType} onChange={(e) => setCForm((f) => ({ ...f, issueType: e.target.value }))}>
@@ -1166,12 +1402,37 @@ export default function ResidentView({
                 <option>Incomplete collection</option>
                 <option>Delayed arrival</option>
                 <option>Waste spilled during loading</option>
+                <option>Rude staff</option>
+                <option>Other</option>
               </select>
             </div>
             <div className="field">
-              <label>Description</label>
-              <textarea className="textarea" required value={cForm.description} onChange={(e) => setCForm((f) => ({ ...f, description: e.target.value }))} placeholder="House number, lane landmark, and what happened..." />
+              <div className="between" style={{ marginBottom: 4 }}>
+                <label style={{ margin: 0 }}>Description</label>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={aiBusy || !backendConnected || cForm.description.trim().length < 4}
+                  onClick={handleAiClassifyComplaint}
+                >
+                  {aiBusy ? "Analyzing…" : "✨ AI Auto-Classify"}
+                </button>
+              </div>
+              <textarea className="textarea" required minLength={5} value={cForm.description} onChange={(e) => setCForm((f) => ({ ...f, description: e.target.value }))} placeholder="House number, lane landmark, and what happened..." />
             </div>
+            {aiPreview && (
+              <div className={`notice ${aiPreview.duplicateOf ? "alert" : "success"}`} style={{ padding: "9px 12px" }}>
+                <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+                  <strong>✨ AI Triage ({aiPreview.priority} Priority · {aiPreview.recommendedSlaHours}h SLA)</strong>
+                  <p style={{ margin: "3px 0 0" }}>{aiPreview.summary}</p>
+                  {aiPreview.duplicateOf && (
+                    <p style={{ margin: "3px 0 0", fontWeight: 600 }}>
+                      Possible duplicate of open ticket {aiPreview.duplicateOf.id} ({aiPreview.duplicateOf.status}).
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
             <div className="field">
               <label>Photo (optional)</label>
               <label className="photo-drop">
@@ -1191,7 +1452,7 @@ export default function ResidentView({
           </form>
         </Modal>
       )}
-      {showPushModal && (
+      {showPushModal && area && (
         <Modal title="Push Alert Preferences" onClose={() => setShowPushModal(false)}>
           <div className="stack-sm">
             <p className="card-sub" style={{ margin: 0 }}>
@@ -1205,6 +1466,8 @@ export default function ResidentView({
             <div className="divider" style={{ margin: "6px 0" }} />
             {[
               { key: "arrival", label: "Vehicle nearby (~10 min before arrival)" },
+              { key: "stopsAwayAlert", label: t(lang, "stopsAwayAlert") },
+              { key: "eveningReminder", label: t(lang, "eveningReminder") },
               { key: "delay", label: "Route delay advisories" },
               { key: "holiday", label: "Holiday & festival reschedules" }
             ].map((pref) => (
@@ -1214,11 +1477,43 @@ export default function ResidentView({
                   style={{ width: 16, height: 16, accentColor: "var(--primary)" }}
                   checked={Boolean(state.pushPrefs[pref.key])}
                   disabled={!state.pushPrefs.enabled}
-                  onChange={(e) => setState((p) => ({ ...p, pushPrefs: { ...p.pushPrefs, [pref.key]: e.target.checked } }))}
+                  onChange={(e) => {
+                    const nextPrefs = { ...state.pushPrefs, [pref.key]: e.target.checked };
+                    setState((p) => ({ ...p, pushPrefs: nextPrefs }));
+                    if (backendConnected && nextPrefs.enabled) {
+                      residentApi.subscribePush({
+                        endpoint: `web-local://${area.id}`,
+                        areaId: area.id,
+                        enabled: true,
+                        arrival: nextPrefs.arrival,
+                        delay: nextPrefs.delay,
+                        holiday: nextPrefs.holiday,
+                        stopsAwayAlert: nextPrefs.stopsAwayAlert,
+                        eveningReminder: nextPrefs.eveningReminder,
+                        eveningReminderTime: nextPrefs.eveningReminderTime
+                      }).catch(() => {});
+                    }
+                  }}
                 />
                 <span style={{ fontSize: 13.5 }}>{pref.label}</span>
               </label>
             ))}
+            {state.pushPrefs.enabled && state.pushPrefs.eveningReminder && (
+              <div className="field" style={{ padding: "0 4px" }}>
+                <label>Evening Reminder Time</label>
+                <input
+                  type="time"
+                  className="input tabular"
+                  value={state.pushPrefs.eveningReminderTime || "19:00"}
+                  onChange={(e) =>
+                    setState((p) => ({
+                      ...p,
+                      pushPrefs: { ...p.pushPrefs, eveningReminderTime: e.target.value }
+                    }))
+                  }
+                />
+              </div>
+            )}
             <div className="row-wrap" style={{ marginTop: 6 }}>
               <button type="button" className="btn btn-secondary btn-sm" onClick={handleSendTestAlert}>
                 <BellIcon /> Send Test Alert

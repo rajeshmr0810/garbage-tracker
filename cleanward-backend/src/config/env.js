@@ -49,7 +49,7 @@ export const env = {
   otpTtlSec: Number(process.env.OTP_TTL_SEC || 300),
   otpMaxAttempts: Number(process.env.OTP_MAX_ATTEMPTS || 5),
 
-  pingIntervalSec: Number(process.env.PING_INTERVAL_SEC || 30),
+  pingIntervalSec: Number(process.env.PING_INTERVAL_SEC || 3),
   staleThresholdSec: Number(process.env.STALE_THRESHOLD_SEC || 120),
   slaHours: Number(process.env.SLA_HOURS || 48),
   minGeofenceMeters: Number(process.env.MIN_GEOFENCE_METERS || 40),

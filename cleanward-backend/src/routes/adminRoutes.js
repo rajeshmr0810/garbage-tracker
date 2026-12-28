@@ -2,7 +2,7 @@ import { Router } from "express";
 import { store } from "../db/store.js";
 import { defaultWeek } from "../db/seedData.js";
 import { asyncHandler, AppError } from "../utils/errors.js";
-import { hashSecret, todayISO } from "../utils/crypto.js";
+import { hashSecret, maskPhone, todayISO } from "../utils/crypto.js";
 import {
   clampGeofenceRadius,
   normalizePhone,
@@ -24,6 +24,7 @@ import { appendAudit, queryAuditLog } from "../services/auditService.js";
 import {
   buildAuditCsv,
   buildComplaintsCsv,
+  buildMonthlyWardReportCsv,
   buildOverflowCsv
 } from "../services/csvService.js";
 import { dispatchPushAlert } from "../services/pushService.js";
@@ -143,6 +144,14 @@ router.patch(
     });
 
     emitEvent("complaint:updated", complaint, ["admin"]);
+    if (complaint.ward) {
+      const { phone, ...publicComplaint } = complaint;
+      emitEvent(
+        "complaint:updated",
+        { ...publicComplaint, phoneMasked: phone ? maskPhone(phone) : "" },
+        [`ward:${complaint.ward}`]
+      );
+    }
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.json({ ok: true, data: complaint });
   })
@@ -175,6 +184,14 @@ router.post(
     });
 
     emitEvent("complaint:escalated", complaint, ["admin"]);
+    if (complaint.ward) {
+      const { phone, ...publicComplaint } = complaint;
+      emitEvent(
+        "complaint:escalated",
+        { ...publicComplaint, phoneMasked: phone ? maskPhone(phone) : "" },
+        [`ward:${complaint.ward}`]
+      );
+    }
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.json({ ok: true, data: complaint });
   })
@@ -385,21 +402,85 @@ router.post(
     const name = requireString(req.body?.name, "Driver name", { min: 2, max: 100 });
     const phone = normalizePhone(req.body?.phone);
     const pin = requireString(req.body?.pin, "PIN", { min: 4, max: 8 });
-    const vehicleId = optionalString(req.body?.vehicleId, 40) || null;
-    const routeId = optionalString(req.body?.routeId, 40) || null;
+    let vehicleId = optionalString(req.body?.vehicleId, 40) || null;
+    let routeId = optionalString(req.body?.routeId, 40) || null;
+    const newVehicleInput = req.body?.newVehicle && typeof req.body.newVehicle === "object" ? req.body.newVehicle : null;
+    const newRouteInput = req.body?.newRoute && typeof req.body.newRoute === "object" ? req.body.newRoute : null;
 
     const { driver, auditEntry } = store.mutate((state) => {
       if (state.drivers.some((d) => d.code.toUpperCase() === code)) {
         throw new AppError(409, `Driver code ${code} already exists.`, "CONFLICT");
       }
+
+      if (!vehicleId && newVehicleInput?.reg) {
+        const reg = requireString(newVehicleInput.reg, "Vehicle registration number", { min: 3, max: 32 }).toUpperCase();
+        const existingVeh = state.vehicles.find((v) => v.reg.toUpperCase() === reg);
+        if (existingVeh) {
+          vehicleId = existingVeh.id;
+        } else {
+          const vId = `v${Date.now()}`;
+          state.vehicles.push({
+            id: vId,
+            reg,
+            type: optionalString(newVehicleInput.type, 80) || "Auto Tipper (1.5T)",
+            status: ["standby", "active", "maintenance"].includes(newVehicleInput.status)
+              ? newVehicleInput.status
+              : "active",
+            fuel: Number.isFinite(Number(newVehicleInput.fuel))
+              ? Math.max(0, Math.min(100, Math.round(Number(newVehicleInput.fuel))))
+              : 100,
+            assignedRouteId: null,
+            backupFor: null
+          });
+          vehicleId = vId;
+        }
+      }
+
       if (vehicleId && !state.vehicles.some((v) => v.id === vehicleId)) {
         throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
       }
+
+      const id = `d${Date.now()}`;
+
+      if (!routeId && newRouteInput?.name) {
+        const rName = requireString(newRouteInput.name, "Route name", { min: 2, max: 140 });
+        const rWard = requireString(newRouteInput.ward || "General Area", "Area / Ward", { min: 2, max: 160 });
+        const rStart = validateTimeHHMM(newRouteInput.startScheduled || "07:00");
+        const rId = `r${Date.now()}`;
+        state.routes.push({
+          id: rId,
+          name: rName,
+          ward: rWard,
+          stateName: optionalString(newRouteInput.stateName, 80),
+          district: optionalString(newRouteInput.district, 80),
+          taluk: optionalString(newRouteInput.taluk, 80),
+          wardNumber: optionalString(newRouteInput.wardNumber, 40),
+          locality: optionalString(newRouteInput.locality, 100),
+          vehicleId,
+          driverId: id,
+          startScheduled: rStart
+        });
+        state.trips[rId] = {
+          active: false,
+          startedAt: null,
+          endedAt: null,
+          lastUpdated: null,
+          progress: 0,
+          delayMinutes: 0,
+          delayReason: "",
+          avgMinPerStop: 15,
+          locationSharing: true,
+          lastLat: null,
+          lastLng: null,
+          stopStatuses: {}
+        };
+        routeId = rId;
+      }
+
       if (routeId && !state.routes.some((r) => r.id === routeId)) {
         throw new AppError(404, "Selected route not found.", "NOT_FOUND");
       }
 
-      const id = `d${Date.now()}`;
       const item = {
         id,
         code,
@@ -424,6 +505,14 @@ router.post(
             if (prevDrv) prevDrv.routeId = null;
           }
           route.driverId = id;
+          if (vehicleId) route.vehicleId = vehicleId;
+        }
+      }
+      if (vehicleId && routeId) {
+        const veh = state.vehicles.find((v) => v.id === vehicleId);
+        if (veh) {
+          veh.assignedRouteId = routeId;
+          if (veh.status === "standby") veh.status = "active";
         }
       }
 
@@ -432,7 +521,7 @@ router.post(
         role: req.user.role,
         category: "Driver",
         target: `${name} (${code})`,
-        detail: `Added driver${routeId ? ` · assigned route ${routeId}` : ""}`
+        detail: `Added driver${routeId ? ` · assigned route ${routeId}` : ""}${vehicleId ? ` · vehicle ${vehicleId}` : ""}`
       });
       const { pinHash: _ignored, ...safe } = item;
       return { driver: safe, auditEntry: audit };
@@ -489,6 +578,29 @@ router.patch(
               if (prevDrv) prevDrv.routeId = null;
             }
             nextRoute.driverId = target.id;
+            if (target.vehicleId) {
+              nextRoute.vehicleId = target.vehicleId;
+            }
+          }
+        }
+      }
+      if (req.body?.vehicleId !== undefined && target.routeId) {
+        const activeRoute = state.routes.find((r) => r.id === target.routeId);
+        if (activeRoute) {
+          if (activeRoute.vehicleId && activeRoute.vehicleId !== target.vehicleId) {
+            const oldVeh = state.vehicles.find((v) => v.id === activeRoute.vehicleId);
+            if (oldVeh && oldVeh.assignedRouteId === activeRoute.id) oldVeh.assignedRouteId = null;
+          }
+          activeRoute.vehicleId = target.vehicleId;
+          if (target.vehicleId) {
+            const nextVeh = state.vehicles.find((v) => v.id === target.vehicleId);
+            if (nextVeh) {
+              if (nextVeh.assignedRouteId && nextVeh.assignedRouteId !== activeRoute.id) {
+                const otherR = state.routes.find((r) => r.id === nextVeh.assignedRouteId);
+                if (otherR) otherR.vehicleId = null;
+              }
+              nextVeh.assignedRouteId = activeRoute.id;
+            }
           }
         }
       }
@@ -549,12 +661,13 @@ router.post(
   "/routes",
   asyncHandler(async (req, res) => {
     const name = requireString(req.body?.name, "Route name", { min: 2, max: 140 });
-    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 80 });
+    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 160 });
     const startScheduled = validateTimeHHMM(req.body?.startScheduled || "07:00");
     const vehicleId = optionalString(req.body?.vehicleId, 40) || null;
     const driverId = optionalString(req.body?.driverId, 40) || null;
+    const initialStops = Array.isArray(req.body?.stops) ? req.body.stops : [];
 
-    const { route, trip, auditEntry } = store.mutate((state) => {
+    const { route, trip, createdStops, auditEntry } = store.mutate((state) => {
       if (vehicleId && !state.vehicles.some((v) => v.id === vehicleId)) {
         throw new AppError(404, "Selected vehicle not found.", "NOT_FOUND");
       }
@@ -563,7 +676,19 @@ router.post(
       }
 
       const id = `r${Date.now()}`;
-      const newRoute = { id, name, ward, vehicleId, driverId, startScheduled };
+      const newRoute = {
+        id,
+        name,
+        ward,
+        stateName: optionalString(req.body?.stateName, 80),
+        district: optionalString(req.body?.district, 80),
+        taluk: optionalString(req.body?.taluk, 80),
+        wardNumber: optionalString(req.body?.wardNumber, 40),
+        locality: optionalString(req.body?.locality, 100),
+        vehicleId,
+        driverId,
+        startScheduled
+      };
       state.routes.push(newRoute);
 
       const newTrip = {
@@ -580,6 +705,42 @@ router.post(
         lastLng: null,
         stopStatuses: {}
       };
+
+      const addedStops = [];
+      initialStops.slice(0, 30).forEach((s, idx) => {
+        const lat = Number(s?.lat);
+        const lng = Number(s?.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const sId = `a${Date.now()}_${idx}`;
+        const stopTime =
+          s.scheduledTime && /^\d{2}:\d{2}$/.test(s.scheduledTime) ? s.scheduledTime : startScheduled;
+        const stopArea = {
+          id: sId,
+          ward: optionalString(s.ward, 80) || ward,
+          name: optionalString(s.name, 140) || `Stop ${idx + 1}`,
+          street: optionalString(s.street, 180) || ward,
+          households: Number.isFinite(Number(s.households)) ? Math.round(Number(s.households)) : 150,
+          routeId: id,
+          order: idx + 1,
+          scheduledTime: stopTime,
+          geofenceRadius: clampGeofenceRadius(s.geofenceRadius ?? 100),
+          x: 120 + idx * 80,
+          y: 120 + (idx % 2) * 80,
+          lat,
+          lng
+        };
+        state.areas.push(stopArea);
+        state.weeklySchedule[sId] = defaultWeek(stopTime);
+        newTrip.stopStatuses[sId] = {
+          status: "pending",
+          completedAt: null,
+          note: "",
+          autoCompleted: false,
+          needsConfirmation: false
+        };
+        addedStops.push(stopArea);
+      });
+
       state.trips[id] = newTrip;
 
       if (vehicleId) {
@@ -609,14 +770,14 @@ router.post(
         role: req.user.role,
         category: "Route",
         target: name,
-        detail: `Created route in ${ward} (starts ${startScheduled})`
+        detail: `Created route in ${ward} (starts ${startScheduled}, ${addedStops.length} stop(s))`
       });
-      return { route: newRoute, trip: newTrip, auditEntry: audit };
+      return { route: newRoute, trip: newTrip, createdStops: addedStops, auditEntry: audit };
     });
 
     emitEvent("audit:entry", auditEntry, ["admin"]);
     await delCachePrefix("cw:routes:");
-    res.status(201).json({ ok: true, data: { ...route, trip } });
+    res.status(201).json({ ok: true, data: { ...route, trip, stops: createdStops } });
   })
 );
 
@@ -628,7 +789,7 @@ router.patch(
       if (!target) throw new AppError(404, "Route not found.", "NOT_FOUND");
 
       if (req.body?.name != null) target.name = requireString(req.body.name, "Route name", { min: 2, max: 140 });
-      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 80 });
+      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 160 });
       if (req.body?.startScheduled != null) target.startScheduled = validateTimeHHMM(req.body.startScheduled);
 
       if (req.body?.vehicleId !== undefined) {
@@ -797,7 +958,7 @@ router.post(
     const password = requireString(req.body?.password, "Password", { min: 6, max: 120 });
     const phone = req.body?.phone ? normalizePhone(req.body.phone) : null;
     const role = requireEnum(req.body?.role || "ward_admin", ["ward_admin", "senior_officer"], "role");
-    const wardScope = requireString(req.body?.wardScope || "All Wards", "Ward scope", { min: 2, max: 80 });
+    const wardScope = requireString(req.body?.wardScope || "All Wards", "Ward scope", { min: 2, max: 160 });
 
     const { admin, auditEntry } = store.mutate((state) => {
       if (state.adminAccounts.some((a) => a.email.toLowerCase() === email)) {
@@ -865,21 +1026,44 @@ router.patch(
   "/overflow-reports/:id",
   asyncHandler(async (req, res) => {
     const status = requireEnum(req.body?.status, ["Open", "Assigned", "Resolved", "Rejected"], "status");
-    const { report, auditEntry } = store.mutate((state) => {
+    const { report, auditEntry, rewardEntry } = store.mutate((state) => {
       const target = state.overflowReports.find((r) => r.id === req.params.id);
       if (!target) throw new AppError(404, "Overflow report not found.", "NOT_FOUND");
       target.status = status;
+
+      // Auto-award +25 Green Points once when verified/resolved (anti-duplicate check)
+      let reward = null;
+      if (status === "Resolved" && target.reporterPhone) {
+        if (!state.greenPoints) state.greenPoints = [];
+        const alreadyAwarded = state.greenPoints.some(
+          (g) => g.sourceType === "verified_report" && g.sourceId === target.id
+        );
+        if (!alreadyAwarded) {
+          reward = {
+            id: `GP-${Date.now().toString(36).toUpperCase()}`,
+            phone: target.reporterPhone,
+            sourceType: "verified_report",
+            sourceId: target.id,
+            points: 25,
+            note: `Verified overflow report ${target.id}`,
+            createdAt: Date.now()
+          };
+          state.greenPoints.unshift(reward);
+        }
+      }
+
       const audit = appendAudit(state, {
         actor: req.user.email,
         role: req.user.role,
         category: "Overflow",
         target: target.id,
-        detail: `Updated overflow report status to ${status}`
+        detail: `Updated overflow report status to ${status}${reward ? " (+25 Green Points awarded)" : ""}`
       });
-      return { report: target, auditEntry: audit };
+      return { report: target, auditEntry: audit, rewardEntry: reward };
     });
+    emitEvent("overflow:updated", report, ["admin"]);
     emitEvent("audit:entry", auditEntry, ["admin"]);
-    res.json({ ok: true, data: report });
+    res.json({ ok: true, data: report, rewarded: Boolean(rewardEntry) });
   })
 );
 
@@ -887,7 +1071,7 @@ router.patch(
 router.post(
   "/areas",
   asyncHandler(async (req, res) => {
-    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 80 });
+    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 160 });
     const name = requireString(req.body?.name, "Locality name", { min: 2, max: 140 });
     const street = requireString(req.body?.street, "Street", { min: 2, max: 180 });
     const routeId = requireString(req.body?.routeId, "routeId", { min: 1, max: 40 });
@@ -896,7 +1080,7 @@ router.post(
     const coords =
       req.body?.lat != null && req.body?.lng != null
         ? validateLatLng(req.body.lat, req.body.lng)
-        : { lat: 12.931 + Math.random() * 0.01, lng: 77.575 + Math.random() * 0.015 };
+        : { lat: 20.5937, lng: 78.9629 };
 
     const { area, auditEntry } = store.mutate((state) => {
       const route = state.routes.find((r) => r.id === routeId);
@@ -906,6 +1090,11 @@ router.post(
       const newArea = {
         id,
         ward,
+        stateName: optionalString(req.body?.stateName, 80),
+        district: optionalString(req.body?.district, 80),
+        taluk: optionalString(req.body?.taluk, 80),
+        wardNumber: optionalString(req.body?.wardNumber, 40),
+        locality: optionalString(req.body?.locality, 100),
         name,
         street,
         households: Number(req.body?.households ?? 190),
@@ -960,7 +1149,7 @@ router.patch(
       const target = state.areas.find((a) => a.id === req.params.areaId);
       if (!target) throw new AppError(404, "Area not found.", "NOT_FOUND");
 
-      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 80 });
+      if (req.body?.ward != null) target.ward = requireString(req.body.ward, "Ward", { min: 2, max: 160 });
       if (req.body?.name != null) target.name = requireString(req.body.name, "Locality name", { min: 2, max: 140 });
       if (req.body?.street != null) target.street = requireString(req.body.street, "Street", { min: 2, max: 180 });
       if (req.body?.households != null) {
@@ -1075,7 +1264,7 @@ router.post(
   "/notices",
   asyncHandler(async (req, res) => {
     const type = requireEnum(req.body?.type, ["delay", "holiday", "alert"], "type");
-    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 80 });
+    const ward = requireString(req.body?.ward, "Ward", { min: 2, max: 160 });
     const title = requireString(req.body?.title, "Title", { min: 3, max: 200 });
     const message = requireString(req.body?.message, "Message", { min: 3, max: 1000 });
 
@@ -1270,6 +1459,107 @@ router.get(
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="cleanward-overflow-${todayISO()}.csv"`);
     res.send(csv);
+  })
+);
+
+router.get(
+  "/exports/monthly-report.csv",
+  asyncHandler(async (_req, res) => {
+    const csv = buildMonthlyWardReportCsv(store.getState(), Date.now());
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="cleanward-monthly-ward-report-${todayISO()}.csv"`);
+    res.send(csv);
+  })
+);
+
+// ── Bulk Waste Pickups Management ─────────────────────────
+router.get(
+  "/bulk-pickups",
+  asyncHandler(async (_req, res) => {
+    res.json({ ok: true, data: store.getState().bulkPickups || [] });
+  })
+);
+
+router.patch(
+  "/bulk-pickups/:id",
+  asyncHandler(async (req, res) => {
+    const status = requireEnum(
+      req.body?.status,
+      ["Open", "Scheduled", "Completed", "Rejected"],
+      "status"
+    );
+    const adminNote = req.body?.adminNote != null ? optionalString(req.body.adminNote, 400) : undefined;
+    const { booking, auditEntry } = store.mutate((state) => {
+      const target = (state.bulkPickups || []).find((b) => b.id === req.params.id);
+      if (!target) throw new AppError(404, "Bulk pickup booking not found.", "NOT_FOUND");
+      target.status = status;
+      if (adminNote !== undefined) target.adminNote = adminNote;
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "BulkPickup",
+        target: target.id,
+        detail: `Updated bulk pickup status to ${status}`
+      });
+      return { booking: target, auditEntry: audit };
+    });
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    res.json({ ok: true, data: booking });
+  })
+);
+
+// ── Green Points Management ───────────────────────────────
+router.get(
+  "/green-points",
+  asyncHandler(async (_req, res) => {
+    res.json({ ok: true, data: store.getState().greenPoints || [] });
+  })
+);
+
+router.post(
+  "/green-points/award",
+  asyncHandler(async (req, res) => {
+    const phone = normalizePhone(req.body?.phone);
+    const points = Number(req.body?.points);
+    if (!Number.isInteger(points) || points < 1 || points > 500) {
+      throw new AppError(400, "Points must be an integer between 1 and 500.", "VALIDATION_ERROR");
+    }
+    const sourceType = requireEnum(
+      req.body?.sourceType || "cleanliness_drive",
+      ["verified_report", "cleanliness_drive", "segregation", "adjustment"],
+      "sourceType"
+    );
+    const note = optionalString(req.body?.note, 200) || "Awarded by Ward Admin";
+    const sourceId = optionalString(req.body?.sourceId, 64) || null;
+
+    const { entry, auditEntry } = store.mutate((state) => {
+      if (!state.greenPoints) state.greenPoints = [];
+      if (sourceId && state.greenPoints.some((g) => g.sourceType === sourceType && g.sourceId === sourceId)) {
+        throw new AppError(409, "Points already awarded for this source ID.", "DUPLICATE_REWARD");
+      }
+      const item = {
+        id: `GP-${Date.now().toString(36).toUpperCase()}`,
+        phone,
+        sourceType,
+        sourceId,
+        points,
+        note,
+        awardedBy: req.user.email,
+        createdAt: Date.now()
+      };
+      state.greenPoints.unshift(item);
+      const audit = appendAudit(state, {
+        actor: req.user.email,
+        role: req.user.role,
+        category: "Rewards",
+        target: `****${phone.slice(-4)}`,
+        detail: `Awarded +${points} Green Points (${sourceType}): ${note}`
+      });
+      return { entry: item, auditEntry: audit };
+    });
+
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+    res.status(201).json({ ok: true, data: entry });
   })
 );
 

@@ -26,8 +26,9 @@ function interpolateTowardNextStop(trip, stops) {
   );
   if (!nextPending) return null;
 
-  const curLat = trip.lastLat ?? stops[0]?.lat ?? 12.931;
-  const curLng = trip.lastLng ?? stops[0]?.lng ?? 77.581;
+  const curLat = Number.isFinite(Number(trip.lastLat)) ? Number(trip.lastLat) : Number(stops[0]?.lat);
+  const curLng = Number.isFinite(Number(trip.lastLng)) ? Number(trip.lastLng) : Number(stops[0]?.lng);
+  if (!Number.isFinite(curLat) || !Number.isFinite(curLng)) return null;
   const step = 0.25;
   return {
     lat: Number((curLat + (nextPending.lat - curLat) * step).toFixed(6)),
@@ -45,68 +46,74 @@ export async function runLiveTick() {
   const locationEvents = [];
   const geofenceHits = [];
 
-  store.mutate((state) => {
-    for (const route of state.routes) {
-      const trip = state.trips[route.id];
-      if (!trip || !trip.active) {
-        warnedStaleRoutes.delete(route.id);
-        continue;
-      }
-
-      // PRD Risk handling: "Driver forgets to share location → Admin alert; show fixed schedule instead"
-      if (isTripStale(trip, now)) {
-        staleRoutes.push({
-          routeId: route.id,
-          routeName: route.name,
-          ward: route.ward,
-          lastUpdated: trip.lastUpdated,
-          locationSharing: Boolean(trip.locationSharing)
-        });
-        continue;
-      }
-
+  const state = store.getState();
+  for (const route of state.routes) {
+    const trip = state.trips[route.id];
+    if (!trip || !trip.active) {
       warnedStaleRoutes.delete(route.id);
-      if (!simulateMovement || !trip.locationSharing) continue;
-
-      const stops = getRouteStops(state.areas, route.id);
-      const nextCoord = interpolateTowardNextStop(trip, stops);
-      if (!nextCoord) continue;
-
-      trip.lastLat = nextCoord.lat;
-      trip.lastLng = nextCoord.lng;
-      trip.lastUpdated = now;
-      trip.progress = Math.min(0.92, Number(((trip.progress || 0) + 0.06).toFixed(3)));
-
-      state.gpsPings.push({
-        routeId: route.id,
-        driverId: route.driverId,
-        lat: nextCoord.lat,
-        lng: nextCoord.lng,
-        speedKmh: 16,
-        accuracyM: 12,
-        source: "live-server",
-        recordedAt: now
-      });
-      if (state.gpsPings.length > 2000) {
-        state.gpsPings = state.gpsPings.slice(-2000);
-      }
-
-      locationEvents.push({
-        routeId: route.id,
-        ward: route.ward,
-        lat: nextCoord.lat,
-        lng: nextCoord.lng,
-        progress: trip.progress,
-        lastUpdated: now,
-        serverTimeMs: now
-      });
-
-      const hits = evaluateGeofence(state, route.id, nextCoord.lat, nextCoord.lng, now);
-      if (hits.length) {
-        geofenceHits.push(...hits);
-      }
+      continue;
     }
-  });
+
+    // PRD Risk handling: "Driver forgets to share location → Admin alert; show fixed schedule instead"
+    if (isTripStale(trip, now, state.settings?.staleThresholdSec)) {
+      staleRoutes.push({
+        routeId: route.id,
+        routeName: route.name,
+        ward: route.ward,
+        lastUpdated: trip.lastUpdated,
+        locationSharing: Boolean(trip.locationSharing)
+      });
+      continue;
+    }
+
+    warnedStaleRoutes.delete(route.id);
+    if (!simulateMovement || !trip.locationSharing) continue;
+
+    const stops = getRouteStops(state.areas, route.id);
+    const nextCoord = interpolateTowardNextStop(trip, stops);
+    if (!nextCoord) continue;
+
+    trip.lastLat = nextCoord.lat;
+    trip.lastLng = nextCoord.lng;
+    trip.lastUpdated = now;
+    trip.progress = Math.min(0.92, Number(((trip.progress || 0) + 0.06).toFixed(3)));
+
+    state.gpsPings.push({
+      routeId: route.id,
+      driverId: route.driverId,
+      lat: nextCoord.lat,
+      lng: nextCoord.lng,
+      speedKmh: 16,
+      accuracyM: 12,
+      source: "live-server",
+      recordedAt: now
+    });
+    if (state.gpsPings.length > 2000) {
+      state.gpsPings = state.gpsPings.slice(-2000);
+    }
+
+    locationEvents.push({
+      routeId: route.id,
+      ward: route.ward,
+      active: true,
+      locationSharing: true,
+      lat: nextCoord.lat,
+      lng: nextCoord.lng,
+      progress: trip.progress,
+      lastUpdated: now,
+      serverTimeMs: now
+    });
+
+    const hits = evaluateGeofence(state, route.id, nextCoord.lat, nextCoord.lng, now);
+    if (hits.length) {
+      geofenceHits.push(...hits);
+    }
+  }
+
+  // Only rewrite DB when simulated movement or geofence hits actually mutated state
+  if (locationEvents.length || geofenceHits.length) {
+    store.persist();
+  }
 
   liveMetrics.lastStaleAlerts = staleRoutes;
 
@@ -157,7 +164,7 @@ export function startLiveTracker() {
   if (tickTimer || process.env.LIVE_TICK_ENABLED === "false" || process.env.NODE_ENV === "test") {
     return;
   }
-  const intervalMs = Math.max(5, env.pingIntervalSec) * 1000;
+  const intervalMs = Math.max(2, env.pingIntervalSec) * 1000;
   liveMetrics.startedAt = Date.now();
   tickTimer = setInterval(() => {
     runLiveTick().catch((err) => {

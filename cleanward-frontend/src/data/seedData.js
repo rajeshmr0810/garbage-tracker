@@ -1,6 +1,6 @@
 export const STORAGE_KEY = "cleanward_react_state_v3";
 export const DEMO_OTP = "";
-export const PING_INTERVAL_SEC = 30;
+export const PING_INTERVAL_SEC = 3;
 export const STALE_THRESHOLD_SEC = 120;
 export const SLA_HOURS = 48;
 
@@ -70,7 +70,10 @@ export function buildDefaultState() {
       enabled: false,
       arrival: true,
       delay: true,
-      holiday: true
+      holiday: true,
+      stopsAwayAlert: true,
+      eveningReminder: false,
+      eveningReminderTime: "19:00"
     },
     session: {
       residentPhone: null,
@@ -105,6 +108,18 @@ export function fmtClock(ts) {
 
 export function fmtClockSec(ts) {
   return ts ? new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+}
+
+export function fmtTime12(hhmm) {
+  if (!hhmm || hhmm === "—") return "—";
+  const m = String(hhmm).trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return String(hhmm);
+  const h24 = Number(m[1]);
+  const min = m[2];
+  if (!Number.isFinite(h24) || h24 < 0 || h24 > 23) return String(hhmm);
+  const period = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${min} ${period}`;
 }
 
 export function fmtAgo(ts, nowMs = Date.now()) {
@@ -251,7 +266,7 @@ export function predictArrival(state, area, nowMs = Date.now()) {
     return {
       state: "scheduled",
       label: "Scheduled Window",
-      window: `${area.scheduledTime} AM`,
+      window: fmtTime12(area.scheduledTime),
       sub: "Trip has not started yet. Showing fixed municipal schedule.",
       stopsAway: idx + 1,
       confidence: "Fixed Schedule",
@@ -265,7 +280,7 @@ export function predictArrival(state, area, nowMs = Date.now()) {
     return {
       state: "stale",
       label: "Fixed Schedule Fallback",
-      window: `${area.scheduledTime} AM (est.)`,
+      window: `${fmtTime12(area.scheduledTime)} (est.)`,
       sub: `Vehicle location hasn't updated since ${fmtAgo(trip.lastUpdated, nowMs)}. Showing timetable fallback.`,
       stopsAway: Math.max(0, idx - completedCount + 1),
       confidence: "Location Stale · Fallback",

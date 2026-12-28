@@ -14,6 +14,7 @@ import { getRouteStops } from "../services/etaService.js";
 import { evaluateGeofence } from "../services/geofenceService.js";
 import { appendAudit } from "../services/auditService.js";
 import { dispatchPushAlert } from "../services/pushService.js";
+import { saveDataUrlImage } from "../services/uploadService.js";
 import { delCachePrefix } from "../cache/redisClient.js";
 import { emitEvent } from "../realtime/socket.js";
 
@@ -267,7 +268,14 @@ router.post(
       ctx.trip.lastLat = lat;
       ctx.trip.lastLng = lng;
       ctx.trip.lastUpdated = now;
-      ctx.trip.progress = Math.min(0.95, (ctx.trip.progress || 0) + 0.08);
+      ctx.trip.locationSharing = true;
+      const routeStops = getRouteStops(state.areas, ctx.route.id);
+      if (routeStops.length > 0) {
+        const completedCount = routeStops.filter(
+          (s) => ctx.trip.stopStatuses?.[s.id]?.status === "completed"
+        ).length;
+        ctx.trip.progress = Number((completedCount / routeStops.length).toFixed(3));
+      }
 
       state.gpsPings.push({
         routeId: ctx.route.id,
@@ -289,7 +297,15 @@ router.post(
     await delCachePrefix("cw:routes:");
     emitEvent(
       "trip:location",
-      { routeId: route.id, lat, lng, lastUpdated: now, progress: trip.progress },
+      {
+        routeId: route.id,
+        active: true,
+        locationSharing: true,
+        lat,
+        lng,
+        lastUpdated: now,
+        progress: trip.progress
+      },
       ["admin", `route:${route.id}`, `ward:${route.ward}`]
     );
 
@@ -388,6 +404,8 @@ router.patch(
         ? validateIntRange(req.body.delayMinutes, 1, 240, "delayMinutes")
         : 15;
     const delayReason = optionalString(req.body?.delayReason, 200) || "Traffic congestion";
+    const proofPhotoUrl = req.body?.proofPhoto ? saveDataUrlImage(req.body.proofPhoto, "proof") : null;
+    const qrCode = optionalString(req.body?.qrCode, 120);
 
     const result = store.mutate((state) => {
       const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
@@ -404,11 +422,21 @@ router.patch(
           completedAt: now,
           note,
           autoCompleted: false,
-          needsConfirmation: false
+          needsConfirmation: false,
+          proofPhoto: proofPhotoUrl || trip.stopStatuses[stop.id]?.proofPhoto || null,
+          qrCode: qrCode || trip.stopStatuses[stop.id]?.qrCode || null
         };
-        trip.progress = 0.08;
+        const routeStops = getRouteStops(state.areas, route.id);
+        const completedCount = routeStops.filter(
+          (s) => trip.stopStatuses?.[s.id]?.status === "completed"
+        ).length;
+        trip.progress = routeStops.length ? Number((completedCount / routeStops.length).toFixed(3)) : 0;
         trip.lastUpdated = now;
-        detail = "Manually marked stop completed";
+        detail = qrCode
+          ? `Marked completed with QR proof (${qrCode})`
+          : proofPhotoUrl
+          ? "Marked completed with photo proof"
+          : "Manually marked stop completed";
       } else if (action === "confirm_geofence") {
         const cur = trip.stopStatuses[stop.id] || { status: "completed", completedAt: now };
         trip.stopStatuses[stop.id] = {
@@ -416,7 +444,9 @@ router.patch(
           status: "completed",
           completedAt: cur.completedAt || now,
           note: "Confirmed by driver after geofence trigger",
-          needsConfirmation: false
+          needsConfirmation: false,
+          proofPhoto: proofPhotoUrl || cur.proofPhoto || null,
+          qrCode: qrCode || cur.qrCode || null
         };
         trip.lastUpdated = now;
         detail = "Confirmed geofence auto-complete";
@@ -722,6 +752,87 @@ router.post(
     emitEvent("audit:entry", result.auditEntry, ["admin"]);
 
     res.status(201).json({ ok: true, data: result.issue });
+  })
+);
+
+// ── Blocked Road Reports ─────────────────────────────────
+router.post(
+  "/road-blocks",
+  asyncHandler(async (req, res) => {
+    const reason = requireString(req.body?.reason, "Reason", { min: 4, max: 400 });
+    const severity = requireEnum(req.body?.severity || "Medium", ["Low", "Medium", "High"], "severity");
+    const areaId = optionalString(req.body?.areaId, 40) || null;
+    const photoUrl = req.body?.photo ? saveDataUrlImage(req.body.photo, "blk") : null;
+
+    const result = store.mutate((state) => {
+      const { driver, route, trip } = getDriverContext(state, req.user.sub, { createTrip: true });
+      if (!state.roadBlocks) state.roadBlocks = [];
+      const stop = areaId
+        ? state.areas.find((a) => a.id === areaId && a.routeId === route?.id)
+        : null;
+      const now = Date.now();
+      const id = nextCodeId(state.roadBlocks, "RB", 101);
+
+      const block = {
+        id,
+        routeId: route?.id || null,
+        areaId: stop?.id || null,
+        driverId: driver.id,
+        reason,
+        severity,
+        photo: photoUrl,
+        status: "Open",
+        createdAt: now
+      };
+      state.roadBlocks.unshift(block);
+
+      if (stop && trip && stop.routeId === route?.id) {
+        trip.delayMinutes = Math.max(trip.delayMinutes || 0, 15);
+        trip.delayReason = `Road blocked: ${reason}`;
+        trip.lastUpdated = now;
+        trip.stopStatuses[stop.id] = {
+          status: "delayed",
+          completedAt: null,
+          note: `Blocked road: ${reason}`,
+          autoCompleted: false,
+          needsConfirmation: false
+        };
+      }
+
+      const notice = {
+        id: `n-rb-${now}`,
+        type: "alert",
+        ward: stop?.ward || route?.ward || "All Wards",
+        title: `Road Blocked · ${stop?.name || route?.name || "Collection Route"}`,
+        message: `${reason}. Pickup may be delayed on this stretch.`,
+        active: true,
+        createdBy: driver.code,
+        createdAt: now
+      };
+      state.notices.unshift(notice);
+
+      const auditEntry = appendAudit(state, {
+        actor: `${driver.name} (${driver.code})`,
+        role: "driver",
+        category: "Route",
+        target: stop?.name || route?.name || id,
+        detail: `Reported blocked road (${severity}): ${reason}`
+      });
+
+      return { block, notice, auditEntry, stop, route, trip };
+    });
+
+    await delCachePrefix("cw:routes:");
+    emitEvent("notice:published", result.notice, ["admin", `ward:${result.notice.ward}`]);
+    if (result.stop && result.route && result.trip) {
+      emitEvent("stop:updated", {
+        routeId: result.route.id,
+        areaId: result.stop.id,
+        stopState: result.trip.stopStatuses[result.stop.id]
+      }, ["admin", `route:${result.route.id}`, `ward:${result.stop.ward}`]);
+    }
+    emitEvent("audit:entry", result.auditEntry, ["admin"]);
+    res.status(201).json({ ok: true, data: result.block });
   })
 );
 

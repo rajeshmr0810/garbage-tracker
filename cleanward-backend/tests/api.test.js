@@ -13,6 +13,11 @@ process.env.UPLOAD_DIR = path.join(tmpDir, "uploads");
 process.env.DEMO_OTP_ENABLED = "true";
 process.env.DEMO_OTP = "482910";
 process.env.JWT_SECRET = "test-secret-key-cleanward-12345";
+process.env.SMS_PROVIDER = "console";
+process.env.RESEND_API_KEY = "";
+process.env.FAST2SMS_API_KEY = "";
+process.env.REDIS_ENABLED = "false";
+process.env.REDIS_URL = "";
 
 const { createApp } = await import("../src/app.js");
 
@@ -151,7 +156,7 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   assert.equal(ping.status, 200);
   assert.ok(ping.json.data.geofenceTriggered.some((h) => h.stopId === area.json.data.id));
 
-  // 6. Resident pickup mismatch & OTP complaint
+  // 6. Resident pickup mismatch & direct complaint (NO OTP required)
   const mismatch = await api("/resident/pickup-confirmations", {
     method: "POST",
     body: JSON.stringify({ areaId: area.json.data.id, answer: "no" })
@@ -159,26 +164,49 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   assert.equal(mismatch.status, 201);
   assert.equal(mismatch.json.data.mismatch, true);
 
-  await api("/auth/resident/send-otp", {
+  // Complaint without any OTP / JWT / phone works immediately
+  const cmpNoOtp = await api("/resident/complaints", {
     method: "POST",
-    body: JSON.stringify({ phone: "9876543210" })
-  });
-  const verify = await api("/auth/resident/verify-otp", {
-    method: "POST",
-    body: JSON.stringify({ phone: "9876543210", otp: "482910" })
-  });
-  assert.equal(verify.status, 200);
-
-  const cmp = await api("/resident/complaints", {
-    method: "POST",
-    token: verify.json.data.token,
     body: JSON.stringify({
       areaId: area.json.data.id,
       issueType: "Missed pickup",
-      description: "Gate lane was skipped."
+      description: "Gate lane was skipped with no OTP."
     })
   });
-  assert.equal(cmp.status, 201);
+  assert.equal(cmpNoOtp.status, 201);
+  assert.equal(cmpNoOtp.json.data.phone, undefined);
+
+  // Complaint with optional phone (no OTP) masks phone in public list
+  const cmpWithPhone = await api("/resident/complaints", {
+    method: "POST",
+    body: JSON.stringify({
+      routeId: route.json.data.id,
+      areaName: "Ward 1 · Main Gate",
+      ward: "Ward 1",
+      phone: "9876543210",
+      issueType: "Delayed arrival",
+      description: "Truck arrived late on main road."
+    })
+  });
+  assert.equal(cmpWithPhone.status, 201);
+  assert.equal(cmpWithPhone.json.data.phoneMasked, "****3210");
+  assert.equal(cmpWithPhone.json.data.phone, undefined);
+
+  const publicCmps = await api("/resident/complaints");
+  assert.equal(publicCmps.status, 200);
+  assert.ok(publicCmps.json.data.length >= 2);
+  assert.ok(publicCmps.json.data.every((c) => c.phone === undefined));
+
+  // Admin assigns driver to complaint with no OTP
+  const assignedCmp = await api(`/admin/complaints/${cmpNoOtp.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ status: "Assigned", assignedTo: "Kiran S. (KA-01-G-1001)" })
+  });
+  assert.equal(assignedCmp.status, 200);
+  assert.equal(assignedCmp.json.data.status, "Assigned");
+
+  const cmp = cmpNoOtp;
 
   // 7. Notice RBAC: Ward Admin cannot delete, Senior Officer can
   const notice = await api("/admin/notices", {
@@ -205,15 +233,47 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   const csv = await api("/admin/exports/complaints.csv", { token: wardToken });
   assert.equal(csv.status, 200);
   assert.match(csv.text, /ComplaintID/);
+  assert.match(csv.text, /Ward 1 · Main Gate/);
+
+  // Driver PATCH vehicleId syncs route vehicleId
+  const patchDrvVeh = await api(`/admin/drivers/${drv.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ vehicleId: v1.json.data.id })
+  });
+  assert.equal(patchDrvVeh.status, 200);
+  const routeCheckAfterDrvPatch = await api("/admin/routes", { token: wardToken });
+  const patchedRouteObj = routeCheckAfterDrvPatch.json.data.find((r) => r.id === route.json.data.id);
+  assert.equal(patchedRouteObj.vehicleId, v1.json.data.id);
+
+  // Long ward label (>80 chars) works on PATCH route and POST notice
+  const longWard = "Ward 29 · Jannapura Extension Near Main Bus Stand (Bhadravathi Municipal Corporation, Shivamogga)";
+  assert.ok(longWard.length > 80);
+  const longNotice = await api("/admin/notices", {
+    method: "POST",
+    token: wardToken,
+    body: JSON.stringify({ type: "alert", ward: longWard, title: "Long ward test", message: "Testing >80 char ward name." })
+  });
+  assert.equal(longNotice.status, 201);
+  await api(`/admin/notices/${longNotice.json.data.id}`, { method: "DELETE", token: seniorToken });
 
   // 9. Stop complete / delay / undo / reset / spoofed upload / double-book / deleted-token security checks
   const manualDone = await api(`/driver/stops/${area.json.data.id}`, {
     method: "PATCH",
     token: drvToken,
-    body: JSON.stringify({ action: "complete" })
+    body: JSON.stringify({ action: "complete", qrCode: "STOP-QR-01" })
   });
   assert.equal(manualDone.status, 200);
   assert.equal(manualDone.json.data.stopState.status, "completed");
+  assert.equal(manualDone.json.data.stopState.qrCode, "STOP-QR-01");
+
+  const roadBlock = await api("/driver/road-blocks", {
+    method: "POST",
+    token: drvToken,
+    body: JSON.stringify({ areaId: area.json.data.id, severity: "High", reason: "Fallen tree blocking street" })
+  });
+  assert.equal(roadBlock.status, 201);
+  assert.equal(roadBlock.json.data.status, "Open");
 
   const manualDelay = await api(`/driver/stops/${area.json.data.id}`, {
     method: "PATCH",
@@ -380,6 +440,210 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
     body: JSON.stringify({ code: "DRV-501", pin: "9999" })
   });
   assert.equal(newPinLogin.status, 200);
+
+  // 9b. Self-service profile & password/PIN update checks
+  const badAdmProfile = await api("/auth/admin/profile", {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ currentPassword: "wrongpassword", newPassword: "evennewerpassword" })
+  });
+  assert.equal(badAdmProfile.status, 401);
+
+  const okAdmProfile = await api("/auth/admin/profile", {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ name: "Ward Admin Updated" })
+  });
+  assert.equal(okAdmProfile.status, 200);
+  assert.equal(okAdmProfile.json.data.name, "Ward Admin Updated");
+
+  const badDrvProfile = await api("/auth/driver/profile", {
+    method: "PATCH",
+    token: drvToken,
+    body: JSON.stringify({ currentPin: "0000", newPin: "5555" })
+  });
+  assert.equal(badDrvProfile.status, 401);
+
+  const okDrvProfile = await api("/auth/driver/profile", {
+    method: "PATCH",
+    token: drvToken,
+    body: JSON.stringify({ name: "Test Driver Updated" })
+  });
+  assert.equal(okDrvProfile.status, 200);
+  assert.equal(okDrvProfile.json.data.name, "Test Driver Updated");
+
+  // 9c. Waste Sorting Guide, Bulk Pickups, AI Triage, Green Points & Monthly CSV
+  const guideRes = await api("/waste-guide?q=battery");
+  assert.equal(guideRes.status, 200);
+  assert.ok(guideRes.json.data.length >= 1);
+  assert.match(guideRes.json.data[0].item.toLowerCase(), /batter/);
+
+  const bulkCreate = await api("/resident/bulk-pickups", {
+    method: "POST",
+    body: JSON.stringify({
+      areaId: area.json.data.id,
+      itemType: "Furniture",
+      preferredDate: "2026-12-30",
+      description: "Old wooden sofa near gate",
+      phone: "9876543210"
+    })
+  });
+  assert.equal(bulkCreate.status, 201);
+
+  const bulkList = await api("/resident/bulk-pickups");
+  assert.equal(bulkList.status, 200);
+  assert.ok(bulkList.json.data.some((b) => b.id === bulkCreate.json.data.id));
+
+  const bulkUpdate = await api(`/admin/bulk-pickups/${bulkCreate.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ status: "Scheduled" })
+  });
+  assert.equal(bulkUpdate.status, 200);
+  assert.equal(bulkUpdate.json.data.status, "Scheduled");
+
+  const ovfCreate = await api("/resident/overflow-reports", {
+    method: "POST",
+    body: JSON.stringify({
+      areaId: area.json.data.id,
+      category: "Overflowing bin",
+      severity: "Medium",
+      description: "Bin full near corner shop",
+      reporterPhone: "9876543210"
+    })
+  });
+  assert.equal(ovfCreate.status, 201);
+  assert.equal(ovfCreate.json.data.aiTriage.status, "manual_review");
+
+  const ovfResolve1 = await api(`/admin/overflow-reports/${ovfCreate.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ status: "Resolved" })
+  });
+  assert.equal(ovfResolve1.status, 200);
+  assert.equal(ovfResolve1.json.rewarded, true);
+
+  // Anti-duplicate check: resolving again must not re-award
+  const ovfResolve2 = await api(`/admin/overflow-reports/${ovfCreate.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ status: "Resolved" })
+  });
+  assert.equal(ovfResolve2.status, 200);
+  assert.equal(ovfResolve2.json.rewarded, false);
+
+  const gpRes = await api("/resident/green-points?phone=9876543210");
+  assert.equal(gpRes.status, 200);
+  assert.equal(gpRes.json.data.totalPoints, 25);
+
+  const award1 = await api("/admin/green-points/award", {
+    method: "POST",
+    token: wardToken,
+    body: JSON.stringify({
+      phone: "9876543210",
+      points: 30,
+      sourceType: "cleanliness_drive",
+      sourceId: "DRIVE-01",
+      note: "Weekend park cleanup"
+    })
+  });
+  assert.equal(award1.status, 201);
+
+  const awardDup = await api("/admin/green-points/award", {
+    method: "POST",
+    token: wardToken,
+    body: JSON.stringify({
+      phone: "9876543210",
+      points: 30,
+      sourceType: "cleanliness_drive",
+      sourceId: "DRIVE-01",
+      note: "Duplicate attempt"
+    })
+  });
+  assert.equal(awardDup.status, 409);
+
+  const monthlyCsv = await api("/admin/exports/monthly-report.csv", { token: wardToken });
+  assert.equal(monthlyCsv.status, 200);
+  assert.match(monthlyCsv.text, /Ward/);
+
+  // 9d. AI Automation across Resident, Driver & Admin portals
+  const aiStatus = await api("/ai/status");
+  assert.equal(aiStatus.status, 200);
+  assert.equal(aiStatus.json.data.builtInEngine, true);
+
+  const aiClassify = await api("/ai/classify-complaint", {
+    method: "POST",
+    body: JSON.stringify({
+      areaId: area.json.data.id,
+      description: "Garbage spilled on the road near school causing bad smell and urgent health risk."
+    })
+  });
+  assert.equal(aiClassify.status, 200);
+  assert.equal(aiClassify.json.data.suggestedIssueType, "Waste spilled during loading");
+  assert.equal(aiClassify.json.data.priority, "High");
+
+  const aiWaste = await api("/ai/waste-chat", {
+    method: "POST",
+    body: JSON.stringify({ question: "Where do I throw old batteries?" })
+  });
+  assert.equal(aiWaste.status, 200);
+  assert.ok(aiWaste.json.data.answer.length > 10);
+
+  const drvBrief = await api("/ai/driver/briefing", { token: drvToken });
+  assert.equal(drvBrief.status, 200);
+  assert.ok(Array.isArray(drvBrief.json.data.tips));
+
+  const drvDelay = await api("/ai/driver/suggest-delay", {
+    method: "POST",
+    token: drvToken,
+    body: JSON.stringify({ note: "tyre puncture on main road" })
+  });
+  assert.equal(drvDelay.status, 200);
+  assert.equal(drvDelay.json.data.reason, "Vehicle mechanical issue");
+
+  const drvOpt = await api("/ai/driver/optimize-route", { method: "POST", token: drvToken });
+  assert.equal(drvOpt.status, 200);
+
+  const admInsights = await api("/ai/admin/insights", { token: wardToken });
+  assert.equal(admInsights.status, 200);
+  assert.equal(typeof admInsights.json.data.healthScore, "number");
+
+  const admDraftNotice = await api("/ai/admin/draft-notice", {
+    method: "POST",
+    token: wardToken,
+    body: JSON.stringify({ type: "delay", ward: "Ward 1", topic: "heavy rain" })
+  });
+  assert.equal(admDraftNotice.status, 200);
+  assert.ok(admDraftNotice.json.data.title && admDraftNotice.json.data.message);
+
+  const admDraftReply = await api("/ai/admin/draft-complaint-reply", {
+    method: "POST",
+    token: wardToken,
+    body: JSON.stringify({ complaintId: cmpNoOtp.json.data.id, status: "Resolved" })
+  });
+  assert.equal(admDraftReply.status, 200);
+  assert.ok(admDraftReply.json.data.note.includes("Resolved"));
+
+  const admAutoAssign = await api("/ai/admin/auto-assign-complaints", {
+    method: "POST",
+    token: wardToken
+  });
+  assert.equal(admAutoAssign.status, 200);
+
+  const admSetting = await api("/ai/admin/settings", {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({ autoAssignComplaints: false })
+  });
+  assert.equal(admSetting.status, 200);
+  assert.equal(admSetting.json.data.autoAssignComplaints, false);
+
+  const admOpt = await api(`/ai/admin/optimize-route/${route.json.data.id}`, {
+    method: "POST",
+    token: wardToken
+  });
+  assert.equal(admOpt.status, 200);
+  assert.ok(admOpt.json.data.orderedStops.length >= 2);
 
   // 10. Clean delete CRUD check + verify deleted driver JWT is immediately revoked
   const delRoute2 = await api(`/admin/routes/${route2.json.data.id}`, { method: "DELETE", token: wardToken });

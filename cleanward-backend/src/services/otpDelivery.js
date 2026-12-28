@@ -85,8 +85,6 @@ export async function deliverSmsOtp(phone, code, purpose = "verification") {
         ? {
             route: "q",
             message,
-            language: "english",
-            flash: 0,
             numbers: digits10
           }
         : {
@@ -97,15 +95,22 @@ export async function deliverSmsOtp(phone, code, purpose = "verification") {
     const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
       method: "POST",
       headers: {
-        authorization: env.fast2SmsApiKey,
-        "Content-Type": "application/json"
+        Authorization: env.fast2SmsApiKey,
+        "Content-Type": "application/json",
+        Accept: "application/json"
       },
       body: JSON.stringify(bodyPayload)
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok || payload.return === false) {
       console.error("[OTP:fast2sms] Failed:", res.status, payload);
-      throw new AppError(502, "Failed to send SMS OTP via Fast2SMS. Check FAST2SMS_API_KEY and balance.", "SMS_SEND_FAILED");
+      const detail =
+        Array.isArray(payload?.message) ? payload.message.join(" ") : payload?.message || "";
+      throw new AppError(
+        502,
+        detail ? `Fast2SMS error: ${detail}` : "Failed to send SMS OTP via Fast2SMS. Check API key, Quick API Access toggle, and wallet balance.",
+        "SMS_SEND_FAILED"
+      );
     }
     console.log(`[OTP:fast2sms] Sent ${purpose} OTP to ${masked}`);
     return { delivered: true, channel: "sms", provider: "fast2sms" };
@@ -170,7 +175,20 @@ export async function deliverEmailOtp(email, code, purpose = "password reset") {
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       console.error("[OTP:resend] Failed:", res.status, errText);
-      throw new AppError(502, "Failed to send OTP email via Resend. Check RESEND_API_KEY and EMAIL_FROM.", "EMAIL_SEND_FAILED");
+      let detail = "";
+      try {
+        const parsed = JSON.parse(errText);
+        detail = parsed?.message || "";
+      } catch {
+        detail = errText.slice(0, 180);
+      }
+      throw new AppError(
+        502,
+        detail
+          ? `Resend error: ${detail}`
+          : "Failed to send OTP email via Resend. Check RESEND_API_KEY and EMAIL_FROM.",
+        "EMAIL_SEND_FAILED"
+      );
     }
     console.log(`[OTP:resend] Sent ${purpose} OTP email to ${email}`);
     return { delivered: true, channel: "email", provider: "resend" };

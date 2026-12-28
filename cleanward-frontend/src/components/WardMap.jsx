@@ -3,11 +3,14 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { PinIcon, RefreshIcon } from "./Icons.jsx";
 import { getDistanceMeters, getRouteStops, isTripStale } from "../data/seedData.js";
-
-const TILE_URL =
-  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
-const TILE_ATTR =
-  'Tiles &copy; <a href="https://www.esri.com/" target="_blank" rel="noopener noreferrer">Esri</a> &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors';
+import {
+  DEFAULT_WORLD_CENTER,
+  DEFAULT_WORLD_ZOOM,
+  GLOBAL_OVERVIEW_CENTER,
+  GLOBAL_OVERVIEW_ZOOM,
+  MAP_LAYERS,
+  searchPlaces
+} from "../lib/geocoding.js";
 
 function formatDist(meters) {
   if (!Number.isFinite(meters)) return "";
@@ -17,18 +20,20 @@ function formatDist(meters) {
 function getTruckLatLng(areas, trips, routeId) {
   const stops = getRouteStops(areas, routeId);
   const trip = trips?.[routeId];
-  if (!stops.length) return { lat: 12.9301, lng: 77.5855, currentIdx: 0, isLiveGps: false };
 
   const firstIncomplete = stops.findIndex(
     (s) => (trip?.stopStatuses?.[s.id]?.status || "pending") !== "completed"
   );
-  const currentIdx = firstIncomplete === -1 ? stops.length - 1 : firstIncomplete;
+  const currentIdx = stops.length ? (firstIncomplete === -1 ? stops.length - 1 : firstIncomplete) : 0;
 
+  // Always prefer real live GPS coordinates from the driver, even before stops are pinned
   if (
     trip &&
+    trip.lastLat != null &&
+    trip.lastLng != null &&
     Number.isFinite(Number(trip.lastLat)) &&
     Number.isFinite(Number(trip.lastLng)) &&
-    Math.abs(Number(trip.lastLat)) > 0.01
+    !(Number(trip.lastLat) === 0 && Number(trip.lastLng) === 0)
   ) {
     return {
       lat: Number(trip.lastLat),
@@ -37,6 +42,8 @@ function getTruckLatLng(areas, trips, routeId) {
       isLiveGps: true
     };
   }
+
+  if (!stops.length) return null;
 
   if (stops.length === 1 || firstIncomplete === -1) {
     const s = stops[currentIdx];
@@ -57,7 +64,7 @@ function getTruckLatLng(areas, trips, routeId) {
 }
 
 function mapsSearchUrl(lat, lng) {
-  return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=17/${lat}/${lng}`;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`;
 }
 
 function mapsDirectionsUrl(destLat, destLng, origin = null) {
@@ -84,12 +91,16 @@ export default function WardMap({
   const tileRef = useRef(null);
   const layerGroupRef = useRef(null);
   const userGroupRef = useRef(null);
-  const hasFitOnceRef = useRef(false);
+  const lastStopsKeyRef = useRef("");
 
+  const [layerKey, setLayerKey] = useState("street");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searching, setSearching] = useState(false);
   const [userLocation, setUserLocation] = useState(null);
   const [locating, setLocating] = useState(false);
   const [locError, setLocError] = useState("");
-  const [zoomPct, setZoomPct] = useState(14);
+  const [zoomPct, setZoomPct] = useState(DEFAULT_WORLD_ZOOM);
 
   const visibleRoutes = routeId
     ? state.routes.filter((r) => r.id === routeId)
@@ -106,21 +117,28 @@ export default function WardMap({
           .sort((a, b) => a.dist - b.dist)[0]
       : null;
 
-  // Initialize Leaflet map once
+  // Initialize Leaflet map once — neutral wide view when no stops exist yet
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    const first = stopsToShow[0] || { lat: 12.9301, lng: 77.5855 };
+    const first = stopsToShow[0];
     const map = L.map(containerRef.current, {
-      center: [first.lat, first.lng],
-      zoom: 14,
-      zoomControl: true,
+      center: first ? [first.lat, first.lng] : DEFAULT_WORLD_CENTER,
+      zoom: first ? 14 : DEFAULT_WORLD_ZOOM,
+      minZoom: 2,
+      maxZoom: 20,
+      worldCopyJump: true,
+      zoomControl: false,
       scrollWheelZoom: true
     });
 
-    tileRef.current = L.tileLayer(TILE_URL, {
-      attribution: TILE_ATTR,
-      maxZoom: 19
+    L.control.zoom({ position: "bottomright" }).addTo(map);
+
+    const initLayer = MAP_LAYERS.street;
+    tileRef.current = L.tileLayer(initLayer.url, {
+      attribution: initLayer.attribution,
+      subdomains: initLayer.subdomains || [],
+      maxZoom: initLayer.maxZoom || 20
     }).addTo(map);
 
     layerGroupRef.current = L.layerGroup().addTo(map);
@@ -139,9 +157,25 @@ export default function WardMap({
       tileRef.current = null;
       layerGroupRef.current = null;
       userGroupRef.current = null;
-      hasFitOnceRef.current = false;
+      lastStopsKeyRef.current = "";
     };
   }, []);
+
+  // Switch Map / Satellite / Terrain / Classic layers cleanly (recreates layer for subdomains & attribution)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const layer = MAP_LAYERS[layerKey] || MAP_LAYERS.street;
+    if (tileRef.current) {
+      map.removeLayer(tileRef.current);
+    }
+    tileRef.current = L.tileLayer(layer.url, {
+      attribution: layer.attribution,
+      subdomains: layer.subdomains || [],
+      maxZoom: layer.maxZoom || 20
+    }).addTo(map);
+    tileRef.current.bringToBack();
+  }, [layerKey]);
 
   // Draw routes, geofence circles, stop pins, overflow markers & live trucks
   useEffect(() => {
@@ -157,13 +191,14 @@ export default function WardMap({
       const stops = getRouteStops(state.areas, route.id);
       if (stops.length < 2) return;
       const trip = state.trips[route.id];
-      const color = rIdx === 0 ? "#059669" : "#2563eb";
+      const palette = ["#059669", "#2563eb", "#d97706", "#7c3aed", "#db2777"];
+      const color = palette[rIdx % palette.length];
       const latlngs = stops.map((s) => [s.lat, s.lng]);
 
       L.polyline(latlngs, {
         color,
         weight: 4,
-        opacity: 0.45,
+        opacity: 0.48,
         dashArray: "8 8",
         lineCap: "round",
         lineJoin: "round"
@@ -171,18 +206,20 @@ export default function WardMap({
 
       if (trip?.active) {
         const truckPos = getTruckLatLng(state.areas, state.trips, route.id);
-        const completedLatLngs = stops
-          .filter((_, i) => i <= Math.max(0, truckPos.currentIdx - 1))
-          .map((s) => [s.lat, s.lng]);
-        completedLatLngs.push([truckPos.lat, truckPos.lng]);
+        if (truckPos) {
+          const completedLatLngs = stops
+            .filter((_, i) => i <= Math.max(0, truckPos.currentIdx - 1))
+            .map((s) => [s.lat, s.lng]);
+          completedLatLngs.push([truckPos.lat, truckPos.lng]);
 
-        L.polyline(completedLatLngs, {
-          color,
-          weight: 5,
-          opacity: 0.92,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(group);
+          L.polyline(completedLatLngs, {
+            color,
+            weight: 5,
+            opacity: 0.92,
+            lineCap: "round",
+            lineJoin: "round"
+          }).addTo(group);
+        }
       }
     });
 
@@ -239,7 +276,7 @@ export default function WardMap({
           weight: 1.5,
           dashArray: "5 4",
           fillColor: st === "completed" ? "#10b981" : "#0d9488",
-          fillOpacity: 0.1
+          fillOpacity: 0.12
         }).addTo(group);
       }
 
@@ -254,7 +291,7 @@ export default function WardMap({
         .bindPopup(`
           <div class="cw-popup">
             <div class="cw-popup-title">${stop.name}</div>
-            <div class="cw-popup-sub">${stop.street}</div>
+            <div class="cw-popup-sub">${stop.ward} · ${stop.street}</div>
             <div class="cw-popup-meta">
               Stop #${stop.order} · ${st.toUpperCase()} · Sched ${stop.scheduledTime}
             </div>
@@ -271,11 +308,13 @@ export default function WardMap({
         .addTo(group);
     });
 
-    // Live truck markers
+    // Live truck markers (shown for active trips or any route with live GPS coords)
+    const liveTruckKeys = [];
     visibleRoutes.forEach((route, rIdx) => {
       const trip = state.trips[route.id];
       if (!trip?.active) return;
       const pos = getTruckLatLng(state.areas, state.trips, route.id);
+      if (!pos) return;
       const stale = isTripStale(trip, nowMs);
       const veh = state.vehicles.find((v) => v.id === route.vehicleId);
       const bg = stale
@@ -287,6 +326,9 @@ export default function WardMap({
         : "#1d4ed8";
       const label = (veh ? veh.reg.slice(-4) : "TRK") + (stale ? " · STALE" : "");
       bounds.push([pos.lat, pos.lng]);
+      if (pos.isLiveGps) {
+        liveTruckKeys.push(`${route.id}:live`);
+      }
 
       const icon = L.divIcon({
         className: "cw-marker-wrap",
@@ -308,6 +350,7 @@ export default function WardMap({
               ${stale ? "⚠️ GPS stale — schedule fallback" : pos.isLiveGps ? "🟢 Live GPS signal" : "📍 Route estimate"}
               ${trip.delayMinutes ? ` · +${trip.delayMinutes}m delay` : ""}
             </div>
+            <div class="cw-popup-sub tabular">${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)}</div>
             <div class="cw-popup-links">
               <a href="${mapsDirectionsUrl(pos.lat, pos.lng, userLocation)}" target="_blank" rel="noopener noreferrer">Navigate ↗</a>
             </div>
@@ -316,9 +359,13 @@ export default function WardMap({
         .addTo(group);
     });
 
-    if (!hasFitOnceRef.current && bounds.length > 0) {
-      map.fitBounds(bounds, { padding: [38, 38], maxZoom: 15 });
-      hasFitOnceRef.current = true;
+    // Auto-fit whenever the set of stops changes OR a live truck first appears without stops
+    const stopsKey = `${stopsToShow.map((s) => `${s.id}:${s.lat}:${s.lng}`).join("|")}||${liveTruckKeys.join(",")}`;
+    if (stopsKey !== lastStopsKeyRef.current) {
+      lastStopsKeyRef.current = stopsKey;
+      if (bounds.length > 0) {
+        map.fitBounds(bounds, { padding: [42, 42], maxZoom: 15 });
+      }
     }
   }, [
     state.areas,
@@ -362,17 +409,39 @@ export default function WardMap({
       .bindPopup(`<div class="cw-popup"><div class="cw-popup-title">Your Live Location</div><div class="cw-popup-sub tabular">${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}</div></div>`)
       .addTo(group);
 
-    map.flyTo([userLocation.lat, userLocation.lng], Math.max(map.getZoom(), 15), { duration: 0.6 });
+    map.flyTo([userLocation.lat, userLocation.lng], Math.max(map.getZoom(), 14), { duration: 0.6 });
   }, [userLocation]);
+
+  const hasActiveTruckPos = visibleRoutes.some((r) => {
+    const t = state.trips[r.id];
+    return t?.active && Boolean(getTruckLatLng(state.areas, state.trips, r.id));
+  });
 
   const handleFit = () => {
     const map = mapRef.current;
     if (!map) return;
     const pts = stopsToShow.map((s) => [s.lat, s.lng]);
+    visibleRoutes.forEach((r) => {
+      if (!state.trips[r.id]?.active) return;
+      const pos = getTruckLatLng(state.areas, state.trips, r.id);
+      if (pos) pts.push([pos.lat, pos.lng]);
+    });
     if (userLocation) pts.push([userLocation.lat, userLocation.lng]);
     if (pts.length > 0) {
-      map.fitBounds(pts, { padding: [38, 38], maxZoom: 15 });
+      map.fitBounds(pts, { padding: [52, 52], maxZoom: 15 });
+    } else {
+      map.flyTo(DEFAULT_WORLD_CENTER, DEFAULT_WORLD_ZOOM, { duration: 0.6 });
     }
+  };
+
+  const handleIndiaOverview = () => {
+    setSearchResults([]);
+    mapRef.current?.flyTo(DEFAULT_WORLD_CENTER, DEFAULT_WORLD_ZOOM, { duration: 0.6 });
+  };
+
+  const handleWorldOverview = () => {
+    setSearchResults([]);
+    mapRef.current?.flyTo(GLOBAL_OVERVIEW_CENTER, GLOBAL_OVERVIEW_ZOOM, { duration: 0.6 });
   };
 
   const handleLocateMe = () => {
@@ -403,14 +472,64 @@ export default function WardMap({
     );
   };
 
+  const handleSearch = async (e) => {
+    e.preventDefault();
+    if (searchQuery.trim().length < 2) return;
+    setSearching(true);
+    try {
+      const hits = await searchPlaces(searchQuery.trim(), { limit: 6 });
+      setSearchResults(hits);
+    } catch {
+      setSearchResults([]);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const jumpToPlace = (item) => {
+    setSearchResults([]);
+    setSearchQuery(item.label);
+    if (mapRef.current) {
+      mapRef.current.flyTo([item.lat, item.lng], item.street && item.street !== item.city ? 15 : 12, {
+        duration: 0.7
+      });
+    }
+  };
+
   return (
-    <div className="card map-card">
+    <div className="card map-card gmap-style">
       <div className="map-head">
         <div>
           <div className="card-title" style={{ fontSize: 15 }}>{title}</div>
-          <div className="card-sub">Live street map · Tap any pin for details & directions</div>
+          <div className="card-sub">Interactive Google-style map · Road, Satellite &amp; Terrain views</div>
         </div>
         <div className="row-wrap" style={{ gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleIndiaOverview}
+            title="Show full India overview"
+          >
+            India
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleWorldOverview}
+            title="Show full world map"
+          >
+            World
+          </button>
+          {(stopsToShow.length > 0 || hasActiveTruckPos) && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleFit}
+              title="Fit all route stops and live vehicles on screen"
+            >
+              {stopsToShow.length > 0 ? "Fit Stops" : "Fit Truck"}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary btn-sm"
@@ -419,14 +538,6 @@ export default function WardMap({
             title="Show your live GPS location & nearest stop"
           >
             <PinIcon /> {locating ? "Locating…" : "My Location"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={handleFit}
-            title="Fit all route stops on screen"
-          >
-            Fit
           </button>
           <button className="btn btn-secondary btn-sm" onClick={onRefresh}>
             <RefreshIcon /> Refresh
@@ -464,6 +575,71 @@ export default function WardMap({
       )}
 
       <div className={`map-viewport ${sizeClass}`}>
+        <div className="gmap-overlay-top">
+          <form onSubmit={handleSearch} className="gmap-search-pill">
+            <span className="gmap-search-icon" aria-hidden="true">⌕</span>
+            <input
+              type="text"
+              className="gmap-search-input"
+              placeholder="Search any state, district, taluk, ward, or street…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="gmap-search-clear"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchResults([]);
+                }}
+                aria-label="Clear search"
+              >
+                ×
+              </button>
+            )}
+            <button type="submit" className="gmap-search-go" disabled={searching}>
+              {searching ? "…" : "Search"}
+            </button>
+            {searchResults.length > 0 && (
+              <div className="picker-results" role="listbox">
+                {searchResults.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="picker-result-item"
+                    onClick={() => jumpToPlace(item)}
+                  >
+                    <strong>{item.name}</strong>
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </form>
+
+          <div className="gmap-layer-pill" role="tablist" aria-label="Map layer">
+            {Object.values(MAP_LAYERS).map((l) => (
+              <button
+                key={l.id}
+                type="button"
+                role="tab"
+                aria-selected={layerKey === l.id}
+                className={`gmap-layer-btn ${layerKey === l.id ? "active" : ""}`}
+                onClick={() => setLayerKey(l.id)}
+              >
+                {l.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {stopsToShow.length === 0 && !hasActiveTruckPos && (
+          <div className="gmap-empty-chip">
+            Overall Map View · Add stops to a route or start a live trip
+          </div>
+        )}
+
         <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
       </div>
 

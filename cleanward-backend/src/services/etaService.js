@@ -4,6 +4,18 @@ export function fmtClock(ts) {
   return ts ? new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "—";
 }
 
+export function fmtTime12(hhmm) {
+  if (!hhmm || hhmm === "—") return "—";
+  const m = String(hhmm).trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return String(hhmm);
+  const h24 = Number(m[1]);
+  const min = m[2];
+  if (!Number.isFinite(h24) || h24 < 0 || h24 > 23) return String(hhmm);
+  const period = h24 >= 12 ? "PM" : "AM";
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, "0")}:${min} ${period}`;
+}
+
 export function fmtAgo(ts, nowMs = Date.now()) {
   if (!ts) return "never";
   const sec = Math.max(0, Math.floor((nowMs - ts) / 1000));
@@ -30,10 +42,10 @@ export function getRouteStops(areas, routeId) {
   return areas.filter((a) => a.routeId === routeId).sort((a, b) => a.order - b.order);
 }
 
-export function isTripStale(trip, nowMs = Date.now()) {
+export function isTripStale(trip, nowMs = Date.now(), thresholdSec = env.staleThresholdSec) {
   if (!trip || !trip.active) return false;
   if (!trip.locationSharing) return true;
-  return (nowMs - trip.lastUpdated) / 1000 > env.staleThresholdSec;
+  return (nowMs - trip.lastUpdated) / 1000 > thresholdSec;
 }
 
 export function getTruckCoords(areas, trips, routeId) {
@@ -96,7 +108,7 @@ export function predictArrival(state, area, nowMs = Date.now()) {
     return {
       state: "scheduled",
       label: "Scheduled Window",
-      window: `${area.scheduledTime} AM`,
+      window: fmtTime12(area.scheduledTime),
       sub: "Trip has not started yet. Showing fixed municipal schedule.",
       stopsAway: idx + 1,
       confidence: "Fixed Schedule",
@@ -107,11 +119,11 @@ export function predictArrival(state, area, nowMs = Date.now()) {
     };
   }
 
-  if (isTripStale(trip, nowMs)) {
+  if (isTripStale(trip, nowMs, state.settings?.staleThresholdSec || env.staleThresholdSec)) {
     return {
       state: "stale",
       label: "Fixed Schedule Fallback",
-      window: `${area.scheduledTime} AM (est.)`,
+      window: `${fmtTime12(area.scheduledTime)} (est.)`,
       sub: `Vehicle location hasn't updated since ${fmtAgo(trip.lastUpdated, nowMs)}. Showing timetable fallback.`,
       stopsAway: Math.max(0, idx - completedCount + 1),
       confidence: "Location Stale · Fallback",

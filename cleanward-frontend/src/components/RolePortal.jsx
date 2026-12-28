@@ -1,6 +1,7 @@
 import React from "react";
 import { ShieldIcon, TruckIcon, PinIcon } from "./Icons.jsx";
 import MagneticWord from "./MagneticWord.jsx";
+import { t } from "../data/i18n.js";
 
 const PORTALS = [
   {
@@ -9,7 +10,7 @@ const PORTALS = [
     title: "Resident Portal",
     subtitle: "Public tracking & complaints",
     description:
-      "Check today's garbage pickup schedule, live vehicle arrival estimate, notices, OTP-verified complaints, overflow reports, and ratings.",
+      "Check today's garbage pickup schedule, live vehicle arrival estimate, notices, instant complaints, overflow reports, and ratings.",
     badge: "No login for schedule",
     badgeClass: "green",
     icon: <PinIcon size={24} />,
@@ -41,7 +42,12 @@ const PORTALS = [
   }
 ];
 
-export default function RolePortal({ onSelect }) {
+export default function RolePortal({ onSelect, lang = "en" }) {
+  const titleKeyMap = {
+    resident: "residentPortal",
+    driver: "driverPortal",
+    admin: "adminPortal"
+  };
   return (
     <div style={{ maxWidth: 980, margin: "24px auto 0", padding: "0 8px" }}>
       <div style={{ textAlign: "center", marginBottom: 28 }}>
@@ -52,10 +58,10 @@ export default function RolePortal({ onSelect }) {
           CleanWard · Separate Role Portals
         </div>
         <h1 style={{ margin: "0 0 8px", fontSize: 30, fontWeight: 800 }}>
-          <MagneticWord>Choose Your Portal</MagneticWord>
+          <MagneticWord>{t(lang, "choosePortal")}</MagneticWord>
         </h1>
         <p className="card-sub" style={{ maxWidth: 560, margin: "0 auto", fontSize: 15 }}>
-          Select the role you want to enter. Once inside, only that portal is displayed.
+          {t(lang, "selectRoleHint")}
         </p>
       </div>
 
@@ -84,7 +90,7 @@ export default function RolePortal({ onSelect }) {
                   {portal.badge}
                 </span>
               </div>
-              <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>{portal.title}</h2>
+              <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>{t(lang, titleKeyMap[portal.id])}</h2>
               <div
                 style={{
                   fontSize: 12.5,

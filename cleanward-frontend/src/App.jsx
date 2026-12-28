@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Preloader from "./components/Preloader.jsx";
-import MouseTrail from "./components/MouseTrail.jsx";
 import Background from "./components/Background.jsx";
 import MagneticWord from "./components/MagneticWord.jsx";
 import ThemeSwitcher from "./components/ThemeSwitcher.jsx";
+import LanguageSwitcher from "./components/LanguageSwitcher.jsx";
+import { LANG_STORAGE_KEY, getInitialLang, t } from "./data/i18n.js";
 import {
   THEME_STORAGE_KEY, getInitialThemeId, getThemeById
 } from "./data/themes.js";
@@ -23,7 +24,7 @@ import {
 import {
   adminApi, clearToken, driverApi, getToken, publicApi, residentApi
 } from "./lib/api.js";
-import { connectSocket, disconnectSocket } from "./lib/socket.js";
+import { connectSocket, disconnectSocket, getSocket } from "./lib/socket.js";
 
 function parsePortalFromPath(pathname) {
   const clean = String(pathname || "/").toLowerCase().replace(/\/+$/, "") || "/";
@@ -53,6 +54,7 @@ function loadInitialState() {
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [themeId, setThemeId] = useState(getInitialThemeId);
+  const [lang, setLang] = useState(getInitialLang);
   const [activePortal, setActivePortal] = useState(() =>
     typeof window !== "undefined" ? parsePortalFromPath(window.location.pathname) : null
   );
@@ -96,6 +98,15 @@ export default function App() {
     setThemeId(nextId);
     addToast(`Switched to ${getThemeById(nextId).label} theme.`, "success");
   }, [addToast]);
+
+  const handleLangChange = useCallback((nextLang) => {
+    setLang(nextLang);
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, nextLang);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -185,21 +196,14 @@ export default function App() {
   }, []);
 
   const refreshResidentComplaints = useCallback(async () => {
-    if (!getToken("resident")) return;
     try {
       const res = await residentApi.getComplaints();
       setState((prev) => ({
         ...prev,
         complaints: res.data || prev.complaints
       }));
-    } catch (err) {
-      if (err?.status === 401) {
-        clearToken("resident");
-        setState((prev) => ({
-          ...prev,
-          session: { ...prev.session, residentPhone: null }
-        }));
-      }
+    } catch {
+      // ignore fetch error when offline
     }
   }, []);
 
@@ -321,7 +325,7 @@ export default function App() {
   useEffect(() => {
     refreshPublicState(state.selectedAreaId).then((ok) => {
       if (ok) {
-        if (getToken("resident")) refreshResidentComplaints();
+        refreshResidentComplaints();
         if (getToken("driver")) refreshDriverRoute();
         if (getToken("admin")) refreshAdminData();
       }
@@ -336,7 +340,7 @@ export default function App() {
       refreshAdminData();
     } else if (state.role === "driver" && state.session.driverId && getToken("driver")) {
       refreshDriverRoute();
-    } else if (state.role === "resident" && getToken("resident")) {
+    } else if (state.role === "resident") {
       refreshResidentComplaints();
     }
   }, [
@@ -379,14 +383,15 @@ export default function App() {
     sock.on("trip:location", (payload) => {
       if (!payload?.routeId) return;
       setState((prev) => {
-        const cur = prev.trips[payload.routeId];
-        if (!cur) return prev;
+        const cur = prev.trips[payload.routeId] || { stopStatuses: {} };
         return {
           ...prev,
           trips: {
             ...prev.trips,
             [payload.routeId]: {
               ...cur,
+              active: payload.active ?? true,
+              locationSharing: payload.locationSharing ?? true,
               lastLat: payload.lat ?? cur.lastLat,
               lastLng: payload.lng ?? cur.lastLng,
               progress: payload.progress ?? cur.progress,
@@ -458,7 +463,7 @@ export default function App() {
                 ...cur.stopStatuses,
                 [hit.stopId]: {
                   status: "completed",
-                  completedAt: hit.triggeredAt || Date.now(),
+                  completedAt: hit.completedAt || hit.triggeredAt || Date.now(),
                   note: `Auto-marked inside ${hit.radiusMeters || 100}m geofence`,
                   autoCompleted: true,
                   needsConfirmation: true
@@ -579,6 +584,18 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline, state.role, state.session.adminEmail, state.session.driverId, state.session.residentPhone]);
 
+  // Keep socket room subscriptions synced as areas/routes load or change
+  useEffect(() => {
+    const sock = getSocket();
+    if (!sock || !socketConnected) return;
+    const wards = Array.from(new Set([
+      ...state.areas.map((a) => a.ward),
+      ...state.routes.map((r) => r.ward)
+    ].filter(Boolean)));
+    wards.forEach((w) => sock.emit("subscribe:ward", w));
+    state.routes.forEach((r) => sock.emit("subscribe:route", r.id));
+  }, [socketConnected, state.areas, state.routes]);
+
   const simulateLocationTick = useCallback((manual = false) => {
     if (backendConnected && !manual) {
       refreshPublicState();
@@ -593,7 +610,7 @@ export default function App() {
       prev.routes.forEach((route) => {
         const trip = nextTrips[route.id];
         if (trip && trip.active && trip.locationSharing) {
-          if (route.id === "r2" && !manual && isTripStale(trip) && prev.role !== "driver") {
+          if (!manual && isTripStale(trip) && prev.role !== "driver") {
             return;
           }
           const nextProgress = (trip.progress || 0) + (manual ? 0.14 : 0.08);
@@ -705,7 +722,7 @@ export default function App() {
     if (ok) {
       if (state.role === "admin" && getToken("admin")) await refreshAdminData();
       if (state.role === "driver" && getToken("driver")) await refreshDriverRoute();
-      if (state.role === "resident" && getToken("resident")) await refreshResidentComplaints();
+      if (state.role === "resident") await refreshResidentComplaints();
       addToast("Synced live data from backend.", "success");
     } else {
       simulateLocationTick(true);
@@ -817,6 +834,7 @@ export default function App() {
     { id: "schedule", label: "Schedule", icon: <CalendarIcon /> },
     { id: "complaints", label: "Complaints", icon: <AlertIcon />, count: state.complaints.length },
     { id: "overflow", label: "Overflow", icon: <DumpIcon /> },
+    { id: "guide", label: "Guide", icon: <CalendarIcon /> },
     { id: "rate", label: "Rate", icon: <StarIcon /> }
   ];
 
@@ -868,16 +886,15 @@ export default function App() {
 
   const portalLabel =
     activePortal === "resident"
-      ? "Resident Portal"
+      ? t(lang, "residentPortal")
       : activePortal === "driver"
-      ? "Driver Portal"
+      ? t(lang, "driverPortal")
       : activePortal === "admin"
-      ? "Admin Portal"
+      ? t(lang, "adminPortal")
       : null;
 
   return (
     <>
-      <MouseTrail themeId={themeId} />
       <Background themeId={themeId} />
       <header className="topbar">
         <button
@@ -906,7 +923,7 @@ export default function App() {
               className="btn btn-ghost btn-sm"
               onClick={() => navigateToPortal(null)}
             >
-              ← Portals
+              {t(lang, "portals")}
             </button>
           </div>
         ) : (
@@ -926,29 +943,32 @@ export default function App() {
                 ? `Offline · ${state.offlineQueue.length} queued`
                 : backendConnected
                 ? state.autoLive
-                  ? `${socketConnected ? "Live WS" : "API Live"} · ${countdown}s`
+                  ? socketConnected
+                    ? "Live GPS · Continuous"
+                    : `API Live · ${countdown}s`
                   : "API Paused"
                 : "Offline"}
             </span>
           </div>
+          <LanguageSwitcher lang={lang} onChange={handleLangChange} />
           <ThemeSwitcher themeId={themeId} onChange={handleThemeChange} />
         </div>
       </header>
 
       <main className={`shell ${activePortal === "admin" ? "admin-mode" : ""} ${hasBnav ? "has-bnav" : ""}`}>
-        {!activePortal && <RolePortal onSelect={navigateToPortal} />}
+        {!activePortal && <RolePortal onSelect={navigateToPortal} lang={lang} />}
         {activePortal === "resident" && (
           <ResidentView
             state={state}
             setState={setState}
             nowMs={nowMs}
+            lang={lang}
             onRefresh={handleRefresh}
             onToggleAutoLive={() => setState((p) => ({ ...p, autoLive: !p.autoLive }))}
             onInstallApp={handleInstallApp}
             canInstallPrompt={Boolean(deferredInstall)}
             isInstalled={isInstalled}
             backendConnected={backendConnected}
-            onRefreshComplaints={refreshResidentComplaints}
             addToast={addToast}
           />
         )}
@@ -957,6 +977,7 @@ export default function App() {
             state={state}
             setState={setState}
             nowMs={nowMs}
+            lang={lang}
             offline={offline}
             enqueueOrRun={enqueueOrRun}
             onToggleOffline={handleToggleOffline}
@@ -972,6 +993,7 @@ export default function App() {
             state={state}
             setState={setState}
             nowMs={nowMs}
+            lang={lang}
             onRefresh={handleRefresh}
             backendConnected={backendConnected}
             onRefreshAdmin={refreshAdminData}

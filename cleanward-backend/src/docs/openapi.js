@@ -28,8 +28,8 @@ export const openApiSpec = {
     "/auth/admin/login": { post: { tags: ["Auth"], summary: "Ward Admin / Senior Officer login" } },
     "/auth/me": { get: { tags: ["Auth"], summary: "Inspect current authenticated token" } },
     "/resident/complaints": {
-      get: { tags: ["Resident"], summary: "List own complaints sorted by SLA" },
-      post: { tags: ["Resident"], summary: "Submit complaint (OTP JWT required, starts 48h SLA)" }
+      get: { tags: ["Resident"], summary: "List complaints sorted by SLA (no OTP required)" },
+      post: { tags: ["Resident"], summary: "Submit complaint directly (no OTP required, starts 48h SLA)" }
     },
     "/resident/pickup-confirmations": {
       get: { tags: ["Resident"], summary: "List pickup confirmations" },

@@ -465,6 +465,101 @@ router.post(
   })
 );
 
+// ── Self-Service Profile & Password / PIN Change ──────────
+router.patch(
+  "/admin/profile",
+  authenticate,
+  asyncHandler(async (req, res) => {
+    if (!["ward_admin", "senior_officer"].includes(req.user.role)) {
+      throw new AppError(403, "Admin role required.", "FORBIDDEN");
+    }
+
+    const result = store.mutate((state) => {
+      const account = state.adminAccounts.find((a) => a.id === req.user.sub && a.active !== false);
+      if (!account) throw new AppError(404, "Admin account not found.", "NOT_FOUND");
+
+      if (req.body?.name != null) {
+        account.name = requireString(req.body.name, "Name", { min: 2, max: 120 });
+      }
+      if (req.body?.phone !== undefined) {
+        const raw = String(req.body.phone || "").trim();
+        account.phone = raw ? normalizePhone(raw) : null;
+      }
+      if (req.body?.email != null) {
+        const nextEmail = requireString(req.body.email, "Email", { min: 5, max: 160 }).toLowerCase();
+        if (state.adminAccounts.some((a) => a.id !== account.id && a.email.toLowerCase() === nextEmail)) {
+          throw new AppError(409, "That email is already used by another admin.", "CONFLICT");
+        }
+        account.email = nextEmail;
+      }
+      if (req.body?.newPassword) {
+        const curPw = requireString(req.body?.currentPassword, "Current password", { min: 1, max: 120 });
+        if (!verifySecret(curPw, account.passwordHash)) {
+          throw new AppError(401, "Current password is incorrect.", "INVALID_CREDENTIALS");
+        }
+        const newPw = requireString(req.body.newPassword, "New password", { min: 6, max: 120 });
+        account.passwordHash = hashSecret(newPw);
+      }
+
+      const auditEntry = appendAudit(state, {
+        actor: account.email,
+        role: account.role,
+        category: "Auth",
+        target: account.email,
+        detail: req.body?.newPassword ? "Updated profile & changed password" : "Updated profile details"
+      });
+      const { passwordHash: _ignored, ...safeAdmin } = account;
+      return { admin: safeAdmin, auditEntry };
+    });
+
+    emitEvent("audit:entry", result.auditEntry, ["admin"]);
+    res.json({ ok: true, data: result.admin, message: "Profile updated successfully." });
+  })
+);
+
+router.patch(
+  "/driver/profile",
+  authenticate,
+  asyncHandler(async (req, res) => {
+    if (req.user.role !== "driver") {
+      throw new AppError(403, "Driver role required.", "FORBIDDEN");
+    }
+
+    const result = store.mutate((state) => {
+      const driver = state.drivers.find((d) => d.id === req.user.sub && d.active !== false);
+      if (!driver) throw new AppError(404, "Driver account not found.", "NOT_FOUND");
+
+      if (req.body?.name != null) {
+        driver.name = requireString(req.body.name, "Name", { min: 2, max: 100 });
+      }
+      if (req.body?.phone != null) {
+        driver.phone = normalizePhone(req.body.phone);
+      }
+      if (req.body?.newPin) {
+        const curPin = requireString(req.body?.currentPin, "Current PIN", { min: 4, max: 8 });
+        if (!verifySecret(curPin, driver.pinHash)) {
+          throw new AppError(401, "Current PIN is incorrect.", "INVALID_CREDENTIALS");
+        }
+        const newPin = requireString(req.body.newPin, "New PIN", { min: 4, max: 8 });
+        driver.pinHash = hashSecret(newPin);
+      }
+
+      const auditEntry = appendAudit(state, {
+        actor: `${driver.name} (${driver.code})`,
+        role: "driver",
+        category: "Auth",
+        target: driver.code,
+        detail: req.body?.newPin ? "Updated profile & changed PIN" : "Updated driver profile details"
+      });
+      const { pinHash: _ignored, ...safeDriver } = driver;
+      return { driver: safeDriver, auditEntry };
+    });
+
+    emitEvent("audit:entry", result.auditEntry, ["admin"]);
+    res.json({ ok: true, data: result.driver, message: "Driver profile updated." });
+  })
+);
+
 // ── Current Authenticated Session ─────────────────────────
 router.get(
   "/me",

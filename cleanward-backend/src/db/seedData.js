@@ -29,6 +29,7 @@ export function buildSeedDatabase() {
     },
     settings: {
       geofenceAutoComplete: true,
+      autoAssignComplaints: true,
       pingIntervalSec: env.pingIntervalSec,
       staleThresholdSec: env.staleThresholdSec,
       slaHours: env.slaHours
@@ -72,7 +73,11 @@ export function buildSeedDatabase() {
     pushSubscriptions: [],
     otpChallenges: {},
     resetChallenges: {},
+    resetTokens: {},
     syncEvents: {},
+    bulkPickups: [],
+    greenPoints: [],
+    roadBlocks: [],
     pilotChecklist: [
       { id: "q1", question: "Which ward will run the pilot?", checked: false },
       { id: "q2", question: "Has the municipality agreed to run the system?", checked: false },
