@@ -201,10 +201,36 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   const assignedCmp = await api(`/admin/complaints/${cmpNoOtp.json.data.id}`, {
     method: "PATCH",
     token: wardToken,
-    body: JSON.stringify({ status: "Assigned", assignedTo: "Kiran S. (KA-01-G-1001)" })
+    body: JSON.stringify({ status: "Assigned", assignedTo: "Kiran S. (KA-01-G-1001)", assignedDriverId: drv.json.data.id, adminNote: "Go back and pick up missed bag" })
   });
   assert.equal(assignedCmp.status, 200);
   assert.equal(assignedCmp.json.data.status, "Assigned");
+  assert.equal(assignedCmp.json.data.assignedDriverId, drv.json.data.id);
+
+  // Driver receives assigned complaint in /driver/me/route and /driver/complaints
+  const drvRouteWithCmp = await api("/driver/me/route", { token: drvToken });
+  assert.equal(drvRouteWithCmp.status, 200);
+  assert.ok(Array.isArray(drvRouteWithCmp.json.data.assignedComplaints));
+  assert.ok(drvRouteWithCmp.json.data.assignedComplaints.some((c) => c.id === cmpNoOtp.json.data.id));
+
+  const drvComplaints = await api("/driver/complaints", { token: drvToken });
+  assert.equal(drvComplaints.status, 200);
+  const foundAssigned = drvComplaints.json.data.find((c) => c.id === cmpNoOtp.json.data.id);
+  assert.ok(foundAssigned);
+  assert.equal(foundAssigned.status, "Assigned");
+  assert.equal(foundAssigned.adminNote, "Go back and pick up missed bag");
+  assert.equal(typeof foundAssigned.lat, "number");
+  assert.equal(typeof foundAssigned.lng, "number");
+
+  // Driver resolves assigned return-pickup complaint
+  const drvResolve = await api(`/driver/complaints/${cmpNoOtp.json.data.id}/resolve`, {
+    method: "PATCH",
+    token: drvToken,
+    body: JSON.stringify({ note: "Returned and collected missed bag" })
+  });
+  assert.equal(drvResolve.status, 200);
+  assert.equal(drvResolve.json.data.status, "Resolved");
+  assert.match(drvResolve.json.data.adminNote, /Returned and collected missed bag/);
 
   const cmp = cmpNoOtp;
 
@@ -667,6 +693,23 @@ test("Full Admin CRUD → Driver Geofence/Sync → Resident OTP/SLA → Senior O
   assert.equal(okAssign.json.data.route.origin.name, "Municipal Depot");
   assert.equal(okAssign.json.data.route.destination.name, "Central Dump Yard");
   assert.equal(okAssign.json.data.vehicle.assignedRouteId, route.json.data.id);
+
+  // Driver end point assignment syncs to driver and linked route
+  const drvEndPt = await api(`/admin/drivers/${drv.json.data.id}`, {
+    method: "PATCH",
+    token: wardToken,
+    body: JSON.stringify({
+      routeId: route.json.data.id,
+      origin: { name: "Ward 1 Gate", lat: 12.929, lng: 77.581 },
+      destination: { name: "North Transfer Station", lat: 12.941, lng: 77.595 }
+    })
+  });
+  assert.equal(drvEndPt.status, 200);
+  assert.equal(drvEndPt.json.data.destination.name, "North Transfer Station");
+  const drvMeAfterEndPt = await api("/driver/me/route", { token: drvToken });
+  assert.equal(drvMeAfterEndPt.status, 200);
+  assert.equal(drvMeAfterEndPt.json.data.driver.destination.name, "North Transfer Station");
+  assert.equal(drvMeAfterEndPt.json.data.route.destination.name, "North Transfer Station");
 
   // 10. Clean delete CRUD check + verify deleted driver JWT is immediately revoked
   const delRoute2 = await api(`/admin/routes/${route2.json.data.id}`, { method: "DELETE", token: wardToken });

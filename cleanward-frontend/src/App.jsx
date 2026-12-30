@@ -211,7 +211,7 @@ export default function App() {
     if (!getToken("driver")) return;
     try {
       const res = await driverApi.getMyRoute();
-      const { driver, route, vehicle, trip, stops, geofenceAutoComplete, vehicleIssues } =
+      const { driver, route, vehicle, trip, stops, geofenceAutoComplete, vehicleIssues, assignedComplaints } =
         res.data || {};
       setState((prev) => {
         const nextDrivers = driver
@@ -249,7 +249,8 @@ export default function App() {
           trips: route && trip ? { ...prev.trips, [route.id]: trip } : prev.trips,
           geofenceAutoComplete:
             geofenceAutoComplete != null ? geofenceAutoComplete : prev.geofenceAutoComplete,
-          vehicleIssues: vehicleIssues || prev.vehicleIssues
+          vehicleIssues: vehicleIssues || prev.vehicleIssues,
+          driverComplaints: Array.isArray(assignedComplaints) ? assignedComplaints : (prev.driverComplaints || [])
         };
       });
     } catch (err) {
@@ -498,8 +499,59 @@ export default function App() {
       if (!cmp?.id) return;
       setState((prev) => ({
         ...prev,
-        complaints: prev.complaints.map((c) => (c.id === cmp.id ? { ...c, ...cmp } : c))
+        complaints: prev.complaints.map((c) => (c.id === cmp.id ? { ...c, ...cmp } : c)),
+        driverComplaints: (prev.driverComplaints || []).map((c) =>
+          c.id === cmp.id ? { ...c, ...cmp } : c
+        )
       }));
+    });
+
+    sock.on("driver:complaint_assigned", (cmp) => {
+      if (!cmp?.id) return;
+      setState((prev) => ({
+        ...prev,
+        driverComplaints: [
+          cmp,
+          ...(prev.driverComplaints || []).filter((c) => c.id !== cmp.id)
+        ]
+      }));
+      const locLabel = cmp.areaName || cmp.ward || "assigned area";
+      const alertTitle = `Urgent Return Pickup · ${cmp.id}`;
+      const alertBody = `${cmp.issueType} at ${locLabel}${cmp.adminNote ? ` — ${cmp.adminNote}` : ""}`;
+      addToast(`🚨 ${alertTitle}: ${alertBody}`, "danger");
+
+      // Audible chime so driver notices immediately
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const playTone = (freq, start, dur) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = freq;
+            gain.gain.setValueAtTime(0.18, ctx.currentTime + start);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + dur);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(ctx.currentTime + start);
+            osc.stop(ctx.currentTime + start + dur);
+          };
+          playTone(880, 0, 0.18);
+          playTone(1174, 0.22, 0.26);
+        }
+      } catch {
+        // ignore audio restriction errors
+      }
+
+      // Native browser notification if permitted
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+        try {
+          new Notification(alertTitle, { body: alertBody, icon: "/icon.svg", requireInteraction: true });
+        } catch {
+          // ignore
+        }
+      }
     });
 
     sock.on("complaint:escalated", (cmp) => {
@@ -848,8 +900,12 @@ export default function App() {
     { id: "rate", label: "Rate", icon: <StarIcon /> }
   ];
 
+  const activeDriverCmpCount = (state.driverComplaints || []).filter(
+    (c) => c.status === "Assigned" || c.status === "Open"
+  ).length;
   const driverMobileTabs = [
     { id: "route", label: "Route", icon: <TruckIcon /> },
+    { id: "complaints", label: "Alerts", icon: <AlertIcon />, count: activeDriverCmpCount },
     { id: "offline", label: "Queue", icon: <WifiOffIcon />, count: state.offlineQueue.length },
     { id: "health", label: "Health", icon: <WrenchIcon /> }
   ];

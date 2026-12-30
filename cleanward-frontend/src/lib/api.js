@@ -211,7 +211,15 @@ export const driverApi = {
   createVehicleIssue: (data) =>
     apiFetch("/driver/vehicle-issues", { method: "POST", body: data, tokenRole: "driver" }),
   reportRoadBlock: (data) =>
-    apiFetch("/driver/road-blocks", { method: "POST", body: data, tokenRole: "driver" })
+    apiFetch("/driver/road-blocks", { method: "POST", body: data, tokenRole: "driver" }),
+  getAssignedComplaints: () =>
+    apiFetch("/driver/complaints", { tokenRole: "driver" }),
+  resolveComplaint: (id, note = "") =>
+    apiFetch(`/driver/complaints/${encodeURIComponent(id)}/resolve`, {
+      method: "PATCH",
+      body: { note },
+      tokenRole: "driver"
+    })
 };
 
 export const adminApi = {

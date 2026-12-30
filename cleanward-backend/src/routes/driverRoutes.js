@@ -15,6 +15,8 @@ import { evaluateGeofence } from "../services/geofenceService.js";
 import { appendAudit } from "../services/auditService.js";
 import { dispatchPushAlert } from "../services/pushService.js";
 import { saveDataUrlImage } from "../services/uploadService.js";
+import { enrichComplaintWithSla } from "../services/slaService.js";
+import { maskPhone } from "../utils/crypto.js";
 import { delCachePrefix } from "../cache/redisClient.js";
 import { emitEvent } from "../realtime/socket.js";
 
@@ -67,13 +69,49 @@ function getDriverContext(state, driverId, { createTrip = false } = {}) {
   return { driver, route, vehicle, trip };
 }
 
+function getDriverAssignedComplaints(state, driver) {
+  if (!driver) return [];
+  const dName = String(driver.name || "").toLowerCase();
+  const dCode = String(driver.code || "").toLowerCase();
+  const matched = (state.complaints || []).filter((c) => {
+    if (c.assignedDriverId === driver.id) return true;
+    const assigned = String(c.assignedTo || "").toLowerCase();
+    if (!assigned) return false;
+    if (dName && assigned.includes(dName)) return true;
+    if (dCode && assigned.includes(dCode)) return true;
+    return false;
+  });
+
+  return matched
+    .sort((a, b) => {
+      const aActive = a.status === "Assigned" || a.status === "Open";
+      const bActive = b.status === "Assigned" || b.status === "Open";
+      if (aActive !== bActive) return aActive ? -1 : 1;
+      return (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0);
+    })
+    .map((c) => {
+      const area = c.areaId ? state.areas.find((a) => a.id === c.areaId) : null;
+      return {
+        ...enrichComplaintWithSla(c),
+        lat: area?.lat ?? null,
+        lng: area?.lng ?? null,
+        street: area?.street || ""
+      };
+    });
+}
+
 // ── Assigned Route, Stops & Current Trip ──────────────────
 router.get(
   "/me/route",
   asyncHandler(async (req, res) => {
     const state = store.getState();
     const { driver, route, vehicle, trip } = getDriverContext(state, req.user.sub);
-    const { pinHash: _ignored, ...safeDriver } = driver;
+    const { pinHash: _ignored, ...rawDriver } = driver;
+    const safeDriver = {
+      ...rawDriver,
+      origin: rawDriver.origin || route?.origin || null,
+      destination: rawDriver.destination || route?.destination || null
+    };
     const stops = route ? getRouteStops(state.areas, route.id) : [];
 
     res.json({
@@ -102,9 +140,75 @@ router.get(
           : null,
         stops,
         geofenceAutoComplete: state.settings.geofenceAutoComplete,
-        vehicleIssues: state.vehicleIssues.filter((vi) => vi.driverId === driver.id)
+        vehicleIssues: state.vehicleIssues.filter((vi) => vi.driverId === driver.id),
+        assignedComplaints: getDriverAssignedComplaints(state, driver)
       }
     });
+  })
+);
+
+// ── Assigned Return-Pickup Complaints for Driver ──────────
+router.get(
+  "/complaints",
+  asyncHandler(async (req, res) => {
+    const state = store.getState();
+    const { driver } = getDriverContext(state, req.user.sub);
+    res.json({ ok: true, data: getDriverAssignedComplaints(state, driver) });
+  })
+);
+
+router.patch(
+  "/complaints/:id/resolve",
+  asyncHandler(async (req, res) => {
+    const note = optionalString(req.body?.note, 400);
+    const { complaint, auditEntry } = store.mutate((state) => {
+      const { driver } = getDriverContext(state, req.user.sub);
+      const target = state.complaints.find((c) => c.id === req.params.id);
+      if (!target) throw new AppError(404, "Complaint not found.", "NOT_FOUND");
+
+      const assigned = String(target.assignedTo || "").toLowerCase();
+      const owns =
+        target.assignedDriverId === driver.id ||
+        (driver.name && assigned.includes(driver.name.toLowerCase())) ||
+        (driver.code && assigned.includes(driver.code.toLowerCase()));
+      if (!owns) {
+        throw new AppError(403, "This complaint is not assigned to you.", "FORBIDDEN");
+      }
+
+      target.status = "Resolved";
+      target.adminNote = note
+        ? `Cleared by ${driver.name}: ${note}`
+        : `Return pickup completed and cleared by ${driver.name} (${driver.code}).`;
+      target.updatedAt = Date.now();
+
+      const audit = appendAudit(state, {
+        actor: `${driver.name} (${driver.code})`,
+        role: "driver",
+        category: "Complaint",
+        target: target.id,
+        detail: `Resolved assigned return pickup (${target.areaName || target.ward})${note ? `: ${note}` : ""}`
+      });
+
+      const area = target.areaId ? state.areas.find((a) => a.id === target.areaId) : null;
+      return {
+        complaint: {
+          ...enrichComplaintWithSla(target),
+          lat: area?.lat ?? null,
+          lng: area?.lng ?? null,
+          street: area?.street || ""
+        },
+        auditEntry: audit
+      };
+    });
+
+    emitEvent("complaint:updated", complaint, ["admin"]);
+    if (complaint.ward) {
+      const { phone, ...publicCmp } = complaint;
+      emitEvent("complaint:updated", { ...publicCmp, phoneMasked: phone ? maskPhone(phone) : "" }, [`ward:${complaint.ward}`]);
+    }
+    emitEvent("audit:entry", auditEntry, ["admin"]);
+
+    res.json({ ok: true, data: complaint });
   })
 );
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  CameraIcon, CheckIcon, ClockIcon, EditIcon, LogoutIcon, PinIcon, RadarIcon, RefreshIcon, TruckIcon,
+  AlertIcon, CameraIcon, CheckIcon, ClockIcon, EditIcon, LogoutIcon, PinIcon, RadarIcon, RefreshIcon, TruckIcon,
   WifiOffIcon, WrenchIcon
 } from "./Icons.jsx";
 import Modal from "./Modal.jsx";
@@ -529,8 +529,29 @@ export default function DriverView({
   const delayedCount = stops.filter((s) => trip?.stopStatuses?.[s.id]?.status === "delayed").length;
   const pendingConfirmCount = stops.filter((s) => trip?.stopStatuses?.[s.id]?.needsConfirmation).length;
 
+  const driverComplaints = state.driverComplaints || [];
+  const activeAssignedComplaints = driverComplaints.filter(
+    (c) => c.status === "Assigned" || c.status === "Open"
+  );
+
+  const handleResolveAssignedComplaint = async (cmp) => {
+    try {
+      const res = await driverApi.resolveComplaint(cmp.id, "Returned to location and collected missed waste.");
+      const updated = res.data;
+      setState((prev) => ({
+        ...prev,
+        driverComplaints: (prev.driverComplaints || []).map((c) => (c.id === cmp.id ? { ...c, ...updated } : c)),
+        complaints: (prev.complaints || []).map((c) => (c.id === cmp.id ? { ...c, ...updated } : c))
+      }));
+      addToast(`Return pickup ${cmp.id} marked Resolved! Admin & resident notified.`, "success");
+    } catch (err) {
+      handleDriverError(err, "Could not resolve assigned complaint.");
+    }
+  };
+
   const tabs = [
     { id: "route", label: "Route & Trip", icon: <TruckIcon /> },
+    { id: "complaints", label: "Return Pickups", icon: <AlertIcon />, count: activeAssignedComplaints.length },
     { id: "offline", label: "Sync Queue", icon: <WifiOffIcon />, count: state.offlineQueue.length },
     { id: "health", label: "Vehicle Health", icon: <WrenchIcon /> }
   ];
@@ -1184,6 +1205,94 @@ export default function DriverView({
         </div>
       ) : null}
 
+      {activeAssignedComplaints.length > 0 && (
+        <div className="notice alert" style={{ marginBottom: 14, flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+          <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <AlertIcon />
+              <strong>
+                🚨 Urgent Return Pickup Assigned ({activeAssignedComplaints.length})
+              </strong>
+            </div>
+            <div className="row-wrap" style={{ gap: 6 }}>
+              {typeof window !== "undefined" && "Notification" in window && Notification.permission === "default" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => Notification.requestPermission().catch(() => {})}
+                >
+                  Enable Sound/Alerts
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setState((p) => ({ ...p, driverTab: "complaints" }))}
+              >
+                View All ({driverComplaints.length})
+              </button>
+            </div>
+          </div>
+          <div className="stack-sm">
+            {activeAssignedComplaints.slice(0, 2).map((cmp) => {
+              const mapsUrl =
+                cmp.lat != null && cmp.lng != null
+                  ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${cmp.lat},${cmp.lng}`)}`
+                  : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cmp.areaName || cmp.ward || "")}`;
+              return (
+                <div
+                  key={cmp.id}
+                  style={{
+                    background: "var(--surface)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 10,
+                    padding: "10px 12px"
+                  }}
+                >
+                  <div className="between" style={{ flexWrap: "wrap", gap: 6 }}>
+                    <div className="row-wrap" style={{ gap: 6 }}>
+                      <strong className="tabular">{cmp.id}</strong>
+                      <span className="badge red">{cmp.issueType}</span>
+                      <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+                        {cmp.areaName || cmp.ward}
+                      </span>
+                    </div>
+                    {cmp.phone && (
+                      <a href={`tel:${cmp.phone}`} className="badge blue tabular">
+                        Call {cmp.phone}
+                      </a>
+                    )}
+                  </div>
+                  <div className="help" style={{ marginTop: 4 }}>{cmp.description}</div>
+                  {cmp.adminNote && (
+                    <div style={{ fontSize: 12.5, color: "var(--primary)", fontWeight: 600, marginTop: 4 }}>
+                      Admin Instruction: {cmp.adminNote}
+                    </div>
+                  )}
+                  <div className="row-wrap" style={{ gap: 8, marginTop: 8 }}>
+                    <a
+                      href={mapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-secondary btn-sm"
+                    >
+                      <PinIcon /> Go Back / Directions ↗
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => handleResolveAssignedComplaint(cmp)}
+                    >
+                      <CheckIcon /> Mark Picked Up (Resolved)
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {state.driverTab === "route" && (
         <div className="grid-asymmetric">
           <div className="stack">
@@ -1300,23 +1409,32 @@ export default function DriverView({
                   )}
                   <h2 style={{ margin: "6px 0 2px", fontSize: 20 }}>{route.name}</h2>
                   <div className="help">{driver.name} ({driver.code}) · Vehicle <strong>{vehicle?.reg || "—"}</strong></div>
-                  {(route.origin?.name || route.destination?.name) && (
-                    <div className="row-wrap" style={{ gap: 8, marginTop: 6 }}>
-                      <span className="badge blue">
-                        From: {route.origin?.name || "Start"} → To: {route.destination?.name || "End"}
-                      </span>
-                      {route.origin?.lat != null && route.destination?.lat != null && (
-                        <a
-                          href={`https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(`${route.origin.lat},${route.origin.lng}`)}&destination=${encodeURIComponent(`${route.destination.lat},${route.destination.lng}`)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn btn-secondary btn-sm"
-                        >
-                          Open Directions ↗
-                        </a>
-                      )}
-                    </div>
-                  )}
+                  {(() => {
+                    const orig = route.origin || driver.origin;
+                    const dest = route.destination || driver.destination;
+                    if (!orig?.name && !dest?.name) return null;
+                    return (
+                      <div className="row-wrap" style={{ gap: 8, marginTop: 6 }}>
+                        <span className="badge blue">
+                          From: {orig?.name || "Start"} → To (End Point): {dest?.name || "Not set"}
+                        </span>
+                        {dest?.lat != null && dest?.lng != null && (
+                          <a
+                            href={
+                              orig?.lat != null && orig?.lng != null
+                                ? `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(`${orig.lat},${orig.lng}`)}&destination=${encodeURIComponent(`${dest.lat},${dest.lng}`)}`
+                                : `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${dest.lat},${dest.lng}`)}`
+                            }
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn btn-secondary btn-sm"
+                          >
+                            Open Directions ↗
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <button className={`btn ${trip?.active ? "btn-danger-soft" : "btn-primary"} btn-lg`} onClick={toggleTrip}>
                   {trip?.active ? "Stop Trip" : "Start Trip"}
@@ -1644,6 +1762,101 @@ export default function DriverView({
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {state.driverTab === "complaints" && (
+        <div className="card">
+          <div className="card-header">
+            <div>
+              <h3 className="card-title">Assigned Return Pickups & Complaints</h3>
+              <p className="card-sub">
+                Instant alerts from Admin when a missed home needs a return pickup.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={async () => {
+                if (!backendConnected || !getToken("driver")) return;
+                try {
+                  const res = await driverApi.getAssignedComplaints();
+                  setState((p) => ({ ...p, driverComplaints: res.data || [] }));
+                  addToast("Refreshed assigned return pickups.", "success");
+                } catch (err) {
+                  handleDriverError(err, "Could not refresh complaints.");
+                }
+              }}
+            >
+              <RefreshIcon /> Refresh
+            </button>
+          </div>
+          {driverComplaints.length === 0 ? (
+            <div className="empty">
+              <h4>No return pickups assigned</h4>
+              <p>You will receive an instant alert and sound notification here if Admin assigns a missed-home complaint to you.</p>
+            </div>
+          ) : (
+            <div className="stack-sm">
+              {driverComplaints.map((cmp) => {
+                const isOpen = cmp.status === "Assigned" || cmp.status === "Open";
+                const mapsUrl =
+                  cmp.lat != null && cmp.lng != null
+                    ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${cmp.lat},${cmp.lng}`)}`
+                    : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cmp.areaName || cmp.ward || "")}`;
+                return (
+                  <div
+                    key={cmp.id}
+                    className="card compact"
+                    style={{
+                      background: isOpen ? "rgba(239,68,68,.06)" : "var(--surface-muted)",
+                      borderColor: isOpen ? "rgba(239,68,68,.35)" : undefined
+                    }}
+                  >
+                    <div className="between" style={{ flexWrap: "wrap", gap: 6 }}>
+                      <div className="row-wrap" style={{ gap: 6 }}>
+                        <strong className="tabular">{cmp.id}</strong>
+                        <span className={`badge ${isOpen ? "red" : "green"}`}>{cmp.status}</span>
+                        <span className="badge gray">{cmp.issueType}</span>
+                        <span style={{ fontWeight: 700 }}>{cmp.areaName || cmp.ward}</span>
+                      </div>
+                      <span className="help">{fmtAgo(cmp.updatedAt || cmp.createdAt, nowMs)}</span>
+                    </div>
+                    <p style={{ margin: "6px 0 4px", fontSize: 13.5 }}>{cmp.description}</p>
+                    {cmp.adminNote && (
+                      <div className="help" style={{ color: "var(--primary)", fontWeight: 600 }}>
+                        Note: {cmp.adminNote}
+                      </div>
+                    )}
+                    <div className="row-wrap" style={{ gap: 8, marginTop: 8 }}>
+                      {cmp.phone && (
+                        <a href={`tel:${cmp.phone}`} className="btn btn-secondary btn-sm">
+                          Call {cmp.phone}
+                        </a>
+                      )}
+                      <a
+                        href={mapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-secondary btn-sm"
+                      >
+                        <PinIcon /> Directions ↗
+                      </a>
+                      {isOpen && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => handleResolveAssignedComplaint(cmp)}
+                        >
+                          <CheckIcon /> Mark Picked Up (Resolved)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

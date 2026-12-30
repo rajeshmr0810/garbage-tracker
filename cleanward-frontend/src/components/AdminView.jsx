@@ -96,7 +96,11 @@ export default function AdminView({
     district: "",
     taluk: "",
     wardNumber: "",
-    locality: ""
+    locality: "",
+    originName: "",
+    destinationName: "",
+    destinationLat: "",
+    destinationLng: ""
   });
   const [newRoute, setNewRoute] = useState({
     name: "",
@@ -1749,6 +1753,11 @@ export default function AdminView({
                             <div><strong>{r?.name || "Unassigned route"}</strong></div>
                             {r?.ward && <div>{r.ward}</div>}
                             <div>{v ? `${v.reg} (${v.type})` : "No vehicle"}</div>
+                            {((d.origin?.name || r?.origin?.name) || (d.destination?.name || r?.destination?.name)) && (
+                              <div style={{ color: "var(--primary)", fontWeight: 700, marginTop: 2 }}>
+                                {d.origin?.name || r?.origin?.name || "Start"} → {d.destination?.name || r?.destination?.name || "End"}
+                              </div>
+                            )}
                           </td>
                           <td>
                             <div className="row-wrap" style={{ gap: 6 }}>
@@ -1759,13 +1768,40 @@ export default function AdminView({
                                 Details
                               </button>
                               <button
+                                className="btn btn-primary btn-sm"
+                                onClick={() =>
+                                  setEditingDriver({
+                                    ...d,
+                                    pin: "",
+                                    vehicleId: d.vehicleId || "",
+                                    routeId: d.routeId || "",
+                                    originName: d.origin?.name || r?.origin?.name || "",
+                                    originLat: d.origin?.lat ?? r?.origin?.lat ?? "",
+                                    originLng: d.origin?.lng ?? r?.origin?.lng ?? "",
+                                    destinationName: d.destination?.name || r?.destination?.name || "",
+                                    destinationLat: d.destination?.lat ?? r?.destination?.lat ?? "",
+                                    destinationLng: d.destination?.lng ?? r?.destination?.lng ?? "",
+                                    pickTarget: "to"
+                                  })
+                                }
+                              >
+                                End Point
+                              </button>
+                              <button
                                 className="btn btn-secondary btn-sm"
                                 onClick={() =>
                                   setEditingDriver({
                                     ...d,
                                     pin: "",
                                     vehicleId: d.vehicleId || "",
-                                    routeId: d.routeId || ""
+                                    routeId: d.routeId || "",
+                                    originName: d.origin?.name || r?.origin?.name || "",
+                                    originLat: d.origin?.lat ?? r?.origin?.lat ?? "",
+                                    originLng: d.origin?.lng ?? r?.origin?.lng ?? "",
+                                    destinationName: d.destination?.name || r?.destination?.name || "",
+                                    destinationLat: d.destination?.lat ?? r?.destination?.lat ?? "",
+                                    destinationLng: d.destination?.lng ?? r?.destination?.lng ?? "",
+                                    pickTarget: "to"
                                   })
                                 }
                               >
@@ -2480,6 +2516,11 @@ export default function AdminView({
                   <div style={{ marginTop: 4 }}>
                     <div><strong>{r.name}</strong> · Starts <span className="tabular">{r.startScheduled}</span> ({stopCount} stops)</div>
                     <div className="help" style={{ marginTop: 3 }}>{hierarchy || r.ward}</div>
+                    {((d.origin?.name || r.origin?.name) || (d.destination?.name || r.destination?.name)) && (
+                      <div className="help" style={{ color: "var(--primary)", fontWeight: 700, marginTop: 3 }}>
+                        From: {d.origin?.name || r.origin?.name || "—"} → To (End Point): {d.destination?.name || r.destination?.name || "—"}
+                      </div>
+                    )}
                     {tr?.delayMinutes > 0 && (
                       <div className="help" style={{ color: "var(--amber)", marginTop: 3 }}>
                         Delay: +{tr.delayMinutes}m {tr.delayReason ? `· ${tr.delayReason}` : ""}
@@ -2487,7 +2528,14 @@ export default function AdminView({
                     )}
                   </div>
                 ) : (
-                  <div className="help" style={{ marginTop: 4 }}>No route assigned yet.</div>
+                  <>
+                    <div className="help" style={{ marginTop: 4 }}>No route assigned yet.</div>
+                    {(d.origin?.name || d.destination?.name) && (
+                      <div className="help" style={{ color: "var(--primary)", fontWeight: 700, marginTop: 3 }}>
+                        From: {d.origin?.name || "—"} → To (End Point): {d.destination?.name || "—"}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -2527,6 +2575,7 @@ export default function AdminView({
                   const res = await adminApi.updateComplaint(managingComplaint.id, {
                     status: managingComplaint.status,
                     assignedTo: managingComplaint.assignedTo || "",
+                    assignedDriverId: managingComplaint.assignedDriverId || undefined,
                     adminNote: managingComplaint.adminNote || "",
                     rejectReason: managingComplaint.status === "Rejected" ? (managingComplaint.rejectReason || "") : ""
                   });
@@ -2587,9 +2636,14 @@ export default function AdminView({
                 value={managingComplaint.assignedTo || ""}
                 onChange={(e) => {
                   const val = e.target.value;
+                  const matchedDrv = state.drivers.find((d) => {
+                    const lbl = `${d.name} (${state.vehicles.find((v) => v.id === d.vehicleId)?.reg || "Standby"})`;
+                    return lbl === val;
+                  });
                   setManagingComplaint((m) => ({
                     ...m,
                     assignedTo: val,
+                    assignedDriverId: matchedDrv?.id || null,
                     status: val && m.status === "Open" ? "Assigned" : m.status
                   }));
                 }}
@@ -3030,6 +3084,16 @@ export default function AdminView({
                   } else if (newDriver.routeId) {
                     payload.routeId = newDriver.routeId;
                   }
+                  if (newDriver.originName?.trim()) {
+                    payload.origin = { name: newDriver.originName.trim() };
+                  }
+                  if (newDriver.destinationName?.trim()) {
+                    payload.destination = {
+                      name: newDriver.destinationName.trim(),
+                      lat: newDriver.destinationLat !== "" && newDriver.destinationLat != null ? Number(newDriver.destinationLat) : null,
+                      lng: newDriver.destinationLng !== "" && newDriver.destinationLng != null ? Number(newDriver.destinationLng) : null
+                    };
+                  }
 
                   const res = await adminApi.createDriver(payload);
                   setState((p) => ({ ...p, drivers: [...p.drivers, res.data] }));
@@ -3054,7 +3118,11 @@ export default function AdminView({
                     district: "",
                     taluk: "",
                     wardNumber: "",
-                    locality: ""
+                    locality: "",
+                    originName: "",
+                    destinationName: "",
+                    destinationLat: "",
+                    destinationLng: ""
                   });
                   setShowDriverModal(false);
                   addToast("Driver, vehicle & route saved!", "success");
@@ -3158,6 +3226,27 @@ export default function AdminView({
                 </datalist>
               </div>
 
+              <div className="grid-2">
+                <div className="field">
+                  <label>Start Point / From (optional)</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. Municipal Depot"
+                    value={newDriver.originName || ""}
+                    onChange={(e) => setNewDriver((d) => ({ ...d, originName: e.target.value }))}
+                  />
+                </div>
+                <div className="field">
+                  <label>End Point / Destination (To)</label>
+                  <input
+                    className="input"
+                    placeholder="e.g. Ward 29 Transfer Station"
+                    value={newDriver.destinationName || ""}
+                    onChange={(e) => setNewDriver((d) => ({ ...d, destinationName: e.target.value }))}
+                  />
+                </div>
+              </div>
+
               <button type="submit" className="btn btn-primary btn-lg">Save Driver & Assignments</button>
             </form>
           </Modal>
@@ -3177,7 +3266,21 @@ export default function AdminView({
                   phone: editingDriver.phone.trim(),
                   ...(editingDriver.pin.trim() ? { pin: editingDriver.pin.trim() } : {}),
                   vehicleId: editingDriver.vehicleId || null,
-                  routeId: editingDriver.routeId || null
+                  routeId: editingDriver.routeId || null,
+                  origin: (editingDriver.originName || "").trim()
+                    ? {
+                        name: editingDriver.originName.trim(),
+                        lat: editingDriver.originLat !== "" && editingDriver.originLat != null ? Number(editingDriver.originLat) : null,
+                        lng: editingDriver.originLng !== "" && editingDriver.originLng != null ? Number(editingDriver.originLng) : null
+                      }
+                    : null,
+                  destination: (editingDriver.destinationName || "").trim()
+                    ? {
+                        name: editingDriver.destinationName.trim(),
+                        lat: editingDriver.destinationLat !== "" && editingDriver.destinationLat != null ? Number(editingDriver.destinationLat) : null,
+                        lng: editingDriver.destinationLng !== "" && editingDriver.destinationLng != null ? Number(editingDriver.destinationLng) : null
+                      }
+                    : null
                 });
                 if (onRefreshAdmin) await onRefreshAdmin();
                 setEditingDriver(null);
@@ -3208,6 +3311,81 @@ export default function AdminView({
                   {state.routes.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                 </select>
               </div>
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Start Point (From)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Municipal Depot"
+                  value={editingDriver.originName ?? editingDriver.origin?.name ?? ""}
+                  onChange={(e) => setEditingDriver((d) => ({ ...d, originName: e.target.value }))}
+                />
+                {editingDriver.originLat !== "" && editingDriver.originLat != null && editingDriver.originLng !== "" && editingDriver.originLng != null && (
+                  <div className="help tabular" style={{ marginTop: 2 }}>
+                    Pin: {Number(editingDriver.originLat).toFixed(4)}, {Number(editingDriver.originLng).toFixed(4)}
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <label>End Point (To / Destination)</label>
+                <input
+                  className="input"
+                  placeholder="e.g. Ward 29 Transfer Station"
+                  value={editingDriver.destinationName ?? editingDriver.destination?.name ?? ""}
+                  onChange={(e) => setEditingDriver((d) => ({ ...d, destinationName: e.target.value }))}
+                />
+                {editingDriver.destinationLat !== "" && editingDriver.destinationLat != null && editingDriver.destinationLng !== "" && editingDriver.destinationLng != null && (
+                  <div className="help tabular" style={{ marginTop: 2 }}>
+                    Pin: {Number(editingDriver.destinationLat).toFixed(4)}, {Number(editingDriver.destinationLng).toFixed(4)}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="field">
+              <div className="between" style={{ marginBottom: 4, flexWrap: "wrap", gap: 6 }}>
+                <label style={{ margin: 0 }}>Optional: Pin Driver Start / End Point on Map</label>
+                <div className="map-layer-toggle">
+                  <button
+                    type="button"
+                    className={`map-layer-btn ${(editingDriver.pickTarget || "to") === "from" ? "active" : ""}`}
+                    onClick={() => setEditingDriver((d) => ({ ...d, pickTarget: "from" }))}
+                  >
+                    Set Start (From)
+                  </button>
+                  <button
+                    type="button"
+                    className={`map-layer-btn ${(editingDriver.pickTarget || "to") === "to" ? "active" : ""}`}
+                    onClick={() => setEditingDriver((d) => ({ ...d, pickTarget: "to" }))}
+                  >
+                    Set End (To)
+                  </button>
+                </div>
+              </div>
+              <LocationPickerMap
+                height={190}
+                lat={(editingDriver.pickTarget || "to") === "from" ? editingDriver.originLat : editingDriver.destinationLat}
+                lng={(editingDriver.pickTarget || "to") === "from" ? editingDriver.originLng : editingDriver.destinationLng}
+                placeholder={(editingDriver.pickTarget || "to") === "from" ? "Search driver start point (From)..." : "Search driver end point (To)..."}
+                onPickLocation={({ lat, lng, place }) => {
+                  const label = place?.name || place?.label || "";
+                  if ((editingDriver.pickTarget || "to") === "from") {
+                    setEditingDriver((d) => ({
+                      ...d,
+                      originLat: String(lat),
+                      originLng: String(lng),
+                      originName: d.originName || label
+                    }));
+                  } else {
+                    setEditingDriver((d) => ({
+                      ...d,
+                      destinationLat: String(lat),
+                      destinationLng: String(lng),
+                      destinationName: d.destinationName || label
+                    }));
+                  }
+                }}
+              />
             </div>
             <button type="submit" className="btn btn-primary btn-lg">Save Driver</button>
           </form>

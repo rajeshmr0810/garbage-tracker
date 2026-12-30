@@ -91,6 +91,7 @@ export function buildDefaultState() {
     weeklySchedule: {},
     notices: [],
     complaints: [],
+    driverComplaints: [],
     pickupConfirmations: [],
     overflowReports: [],
     ratings: [],

@@ -89,7 +89,7 @@ router.post(
     const date = optionalString(req.body?.date, 20) || todayISO();
     const photoUrl = saveDataUrlImage(req.body?.photo, "cmp");
 
-    const { complaint, auditEntry, ward } = store.mutate((state) => {
+    const { complaint, auditEntry, ward, assignedDriverId, areaCoords } = store.mutate((state) => {
       const targetArea = rawAreaId ? state.areas.find((a) => a.id === rawAreaId) : null;
       const targetRoute = !targetArea && rawRouteId ? state.routes.find((r) => r.id === rawRouteId) : null;
 
@@ -137,6 +137,7 @@ router.post(
         photo: photoUrl,
         status: bestDriver ? "Assigned" : "Open",
         assignedTo: bestDriver ? bestDriver.label : "",
+        assignedDriverId: bestDriver ? bestDriver.driver.id : null,
         adminNote: bestDriver ? `Auto-assigned by AI Dispatcher (${bestDriver.reason}).` : "",
         rejectReason: "",
         slaHours: aiAnalysis.recommendedSlaHours || state.settings.slaHours || env.slaHours,
@@ -161,12 +162,31 @@ router.post(
         })`
       });
 
-      return { complaint: enrichComplaintWithSla(newItem, now), auditEntry: entry, ward: resolvedWard };
+      return {
+        complaint: enrichComplaintWithSla(newItem, now),
+        auditEntry: entry,
+        ward: resolvedWard,
+        assignedDriverId: bestDriver?.driver?.id || null,
+        areaCoords: targetArea ? { lat: targetArea.lat, lng: targetArea.lng, street: targetArea.street } : null
+      };
     });
 
     const publicComplaint = sanitizeComplaintForPublic(complaint);
     emitEvent("complaint:created", complaint, ["admin"]);
     if (ward) emitEvent("complaint:created", publicComplaint, [`ward:${ward}`]);
+    if (assignedDriverId) {
+      emitEvent(
+        "driver:complaint_assigned",
+        {
+          ...complaint,
+          lat: areaCoords?.lat ?? null,
+          lng: areaCoords?.lng ?? null,
+          street: areaCoords?.street || "",
+          assignedAt: Date.now()
+        },
+        [`driver:${assignedDriverId}`]
+      );
+    }
     emitEvent("audit:entry", auditEntry, ["admin"]);
 
     res.status(201).json({ ok: true, data: publicComplaint });

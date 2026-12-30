@@ -157,6 +157,7 @@ router.post(
         });
         if (!best) break;
         cmp.assignedTo = best.label;
+        cmp.assignedDriverId = best.driver.id;
         cmp.status = "Assigned";
         if (!cmp.adminNote) {
           cmp.adminNote = `Auto-assigned by AI Dispatcher (${best.reason}).`;
@@ -167,7 +168,14 @@ router.post(
           assignReason: best.reason
         };
         cmp.updatedAt = Date.now();
-        assignedList.push(enrichComplaintWithSla(cmp));
+        const area = cmp.areaId ? state.areas.find((a) => a.id === cmp.areaId) : null;
+        assignedList.push({
+          ...enrichComplaintWithSla(cmp),
+          _driverId: best.driver.id,
+          _lat: area?.lat ?? null,
+          _lng: area?.lng ?? null,
+          _street: area?.street || ""
+        });
       }
 
       const entry = assignedList.length
@@ -183,11 +191,19 @@ router.post(
       return { updated: assignedList, auditEntry: entry };
     });
 
-    for (const cmp of updated) {
+    for (const rawCmp of updated) {
+      const { _driverId, _lat, _lng, _street, ...cmp } = rawCmp;
       emitEvent("complaint:updated", cmp, ["admin"]);
       if (cmp.ward) {
         const { phone, ...publicCmp } = cmp;
         emitEvent("complaint:updated", { ...publicCmp, phoneMasked: phone ? maskPhone(phone) : "" }, [`ward:${cmp.ward}`]);
+      }
+      if (_driverId) {
+        emitEvent(
+          "driver:complaint_assigned",
+          { ...cmp, lat: _lat, lng: _lng, street: _street, assignedAt: Date.now() },
+          [`driver:${_driverId}`]
+        );
       }
     }
     if (auditEntry) emitEvent("audit:entry", auditEntry, ["admin"]);
@@ -196,7 +212,7 @@ router.post(
       ok: true,
       data: {
         assignedCount: updated.length,
-        complaints: updated
+        complaints: updated.map(({ _driverId, _lat, _lng, _street, ...rest }) => rest)
       }
     });
   })

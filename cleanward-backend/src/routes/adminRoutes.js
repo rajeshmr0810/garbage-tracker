@@ -144,12 +144,19 @@ router.patch(
       ? requireEnum(req.body.status, ["Open", "Assigned", "Resolved", "Rejected"], "status")
       : undefined;
     const assignedTo = req.body?.assignedTo != null ? optionalString(req.body.assignedTo, 160) : undefined;
+    const assignedDriverIdInput = req.body?.assignedDriverId !== undefined
+      ? optionalString(req.body.assignedDriverId, 40) || null
+      : undefined;
     const adminNote = req.body?.adminNote != null ? optionalString(req.body.adminNote, 600) : undefined;
     const rejectReason = req.body?.rejectReason != null ? optionalString(req.body.rejectReason, 300) : undefined;
 
-    const { complaint, auditEntry } = store.mutate((state) => {
+    const { complaint, auditEntry, targetDriver, areaCoords, newlyAssigned } = store.mutate((state) => {
       const target = state.complaints.find((c) => c.id === req.params.id);
       if (!target) throw new AppError(404, "Complaint not found.", "NOT_FOUND");
+
+      const prevDriverId = target.assignedDriverId || null;
+      const prevAssignedTo = target.assignedTo || "";
+      const prevStatus = target.status;
 
       if (status !== undefined) target.status = status;
       if (assignedTo !== undefined) target.assignedTo = assignedTo;
@@ -157,7 +164,46 @@ router.patch(
       if (rejectReason !== undefined || target.status !== "Rejected") {
         target.rejectReason = target.status === "Rejected" ? rejectReason || target.rejectReason : "";
       }
+
+      let matchedDriver = null;
+      if (assignedDriverIdInput !== undefined) {
+        matchedDriver = assignedDriverIdInput
+          ? state.drivers.find((d) => d.id === assignedDriverIdInput) || null
+          : null;
+        target.assignedDriverId = matchedDriver?.id || null;
+      } else if (assignedTo !== undefined) {
+        const lowerAssign = assignedTo.toLowerCase();
+        matchedDriver = lowerAssign
+          ? state.drivers.find(
+              (d) =>
+                (d.name && lowerAssign.includes(d.name.toLowerCase())) ||
+                (d.code && lowerAssign.includes(d.code.toLowerCase()))
+            ) || null
+          : null;
+        target.assignedDriverId = matchedDriver?.id || null;
+      } else if (target.assignedDriverId) {
+        matchedDriver = state.drivers.find((d) => d.id === target.assignedDriverId) || null;
+      } else if (target.assignedTo) {
+        const lowerAssign = target.assignedTo.toLowerCase();
+        matchedDriver =
+          state.drivers.find(
+            (d) =>
+              (d.name && lowerAssign.includes(d.name.toLowerCase())) ||
+              (d.code && lowerAssign.includes(d.code.toLowerCase()))
+          ) || null;
+      }
+
       target.updatedAt = Date.now();
+      const area = target.areaId ? state.areas.find((a) => a.id === target.areaId) : null;
+      const enriched = enrichComplaintWithSla(target);
+
+      const didAssign =
+        matchedDriver &&
+        enriched.status === "Assigned" &&
+        (prevDriverId !== matchedDriver.id ||
+          prevAssignedTo !== enriched.assignedTo ||
+          prevStatus !== "Assigned" ||
+          (adminNote !== undefined && adminNote.length > 0));
 
       const audit = appendAudit(state, {
         actor: req.user.email,
@@ -167,7 +213,13 @@ router.patch(
         detail: `Updated status to ${target.status}${target.assignedTo ? ` · Assigned: ${target.assignedTo}` : ""}`
       });
 
-      return { complaint: enrichComplaintWithSla(target), auditEntry: audit };
+      return {
+        complaint: enriched,
+        auditEntry: audit,
+        targetDriver: matchedDriver,
+        areaCoords: area ? { lat: area.lat, lng: area.lng, street: area.street } : null,
+        newlyAssigned: Boolean(didAssign)
+      };
     });
 
     emitEvent("complaint:updated", complaint, ["admin"]);
@@ -178,6 +230,27 @@ router.patch(
         { ...publicComplaint, phoneMasked: phone ? maskPhone(phone) : "" },
         [`ward:${complaint.ward}`]
       );
+    }
+    if (targetDriver) {
+      const driverPayload = {
+        ...complaint,
+        lat: areaCoords?.lat ?? null,
+        lng: areaCoords?.lng ?? null,
+        street: areaCoords?.street || "",
+        assignedAt: Date.now()
+      };
+      if (newlyAssigned) {
+        emitEvent("driver:complaint_assigned", driverPayload, [`driver:${targetDriver.id}`]);
+        await dispatchPushAlert(store.getState(), {
+          type: "delay",
+          ward: complaint.ward || "All Wards",
+          areaId: complaint.areaId || null,
+          title: `Urgent Return Pickup · ${complaint.id}`,
+          body: `${complaint.issueType} at ${complaint.areaName || complaint.ward}${complaint.adminNote ? ` — ${complaint.adminNote}` : ""}`
+        });
+      } else {
+        emitEvent("complaint:updated", driverPayload, [`driver:${targetDriver.id}`]);
+      }
     }
     emitEvent("audit:entry", auditEntry, ["admin"]);
     res.json({ ok: true, data: complaint });
@@ -517,7 +590,18 @@ router.patch(
         }
       } else if (targetRoute.driverId) {
         const drv = state.drivers.find((d) => d.id === targetRoute.driverId);
-        if (drv) drv.vehicleId = veh.id;
+        if (drv) {
+          drv.vehicleId = veh.id;
+          drv.origin = origin;
+          drv.destination = destination;
+        }
+      }
+      if (requestedDriverId) {
+        const drv = state.drivers.find((d) => d.id === requestedDriverId);
+        if (drv) {
+          drv.origin = origin;
+          drv.destination = destination;
+        }
       }
 
       const audit = appendAudit(state, {
@@ -557,6 +641,8 @@ router.post(
     let routeId = optionalString(req.body?.routeId, 40) || null;
     const newVehicleInput = req.body?.newVehicle && typeof req.body.newVehicle === "object" ? req.body.newVehicle : null;
     const newRouteInput = req.body?.newRoute && typeof req.body.newRoute === "object" ? req.body.newRoute : null;
+    const driverOrigin = sanitizeEndpoint(req.body?.origin ?? newRouteInput?.origin);
+    const driverDestination = sanitizeEndpoint(req.body?.destination ?? newRouteInput?.destination);
 
     const { driver, auditEntry } = store.mutate((state) => {
       if (state.drivers.some((d) => d.code.toUpperCase() === code)) {
@@ -609,7 +695,9 @@ router.post(
           locality: optionalString(newRouteInput.locality, 100),
           vehicleId,
           driverId: id,
-          startScheduled: rStart
+          startScheduled: rStart,
+          origin: driverOrigin,
+          destination: driverDestination
         });
         state.trips[rId] = {
           active: false,
@@ -640,6 +728,8 @@ router.post(
         phone,
         vehicleId,
         routeId,
+        origin: driverOrigin,
+        destination: driverDestination,
         onTimePct: 100,
         avgStopMin: 15,
         tripsThisWeek: 0,
@@ -657,6 +747,8 @@ router.post(
           }
           route.driverId = id;
           if (vehicleId) route.vehicleId = vehicleId;
+          if (driverOrigin) route.origin = driverOrigin;
+          if (driverDestination) route.destination = driverDestination;
         }
       }
       if (vehicleId && routeId) {
@@ -687,7 +779,7 @@ router.post(
 router.patch(
   "/drivers/:id",
   asyncHandler(async (req, res) => {
-    const { driver, auditEntry } = store.mutate((state) => {
+    const { driver, syncedRoute, auditEntry } = store.mutate((state) => {
       const target = state.drivers.find((d) => d.id === req.params.id);
       if (!target) throw new AppError(404, "Driver not found.", "NOT_FOUND");
 
@@ -756,18 +848,40 @@ router.patch(
         }
       }
       if (req.body?.active != null) target.active = Boolean(req.body.active);
+      let syncedRoute = null;
+      if (req.body?.origin !== undefined) {
+        target.origin = sanitizeEndpoint(req.body.origin);
+      }
+      if (req.body?.destination !== undefined) {
+        target.destination = sanitizeEndpoint(req.body.destination);
+      }
+      if ((req.body?.origin !== undefined || req.body?.destination !== undefined) && target.routeId) {
+        const activeRoute = state.routes.find((r) => r.id === target.routeId);
+        if (activeRoute) {
+          if (req.body?.origin !== undefined) activeRoute.origin = target.origin;
+          if (req.body?.destination !== undefined) activeRoute.destination = target.destination;
+          syncedRoute = activeRoute;
+        }
+      }
 
+      const endPointNote =
+        target.origin?.name || target.destination?.name
+          ? ` · Path: ${target.origin?.name || "—"} → ${target.destination?.name || "—"}`
+          : "";
       const audit = appendAudit(state, {
         actor: req.user.email,
         role: req.user.role,
         category: "Driver",
         target: `${target.name} (${target.code})`,
-        detail: "Updated driver profile / assignment"
+        detail: `Updated driver profile / assignment${endPointNote}`
       });
       const { pinHash: _ignored, ...safe } = target;
-      return { driver: safe, auditEntry: audit };
+      return { driver: safe, syncedRoute, auditEntry: audit };
     });
 
+    if (syncedRoute) {
+      emitEvent("route:updated", syncedRoute, ["admin", `route:${syncedRoute.id}`, ...(syncedRoute.ward ? [`ward:${syncedRoute.ward}`] : [])]);
+    }
     emitEvent("audit:entry", auditEntry, ["admin"]);
     await delCachePrefix("cw:routes:");
     res.json({ ok: true, data: driver });
