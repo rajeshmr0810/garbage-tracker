@@ -22,13 +22,15 @@ services:
       - key: LIVE_SIMULATION
         value: "true"
       - key: PING_INTERVAL_SEC
-        value: "30"
+        value: "3"
       - key: STALE_THRESHOLD_SEC
         value: "120"
       - key: SLA_HOURS
         value: "48"
+      - key: ASSIGNMENT_ESCALATION_MIN
+        value: "30"
       - key: DEMO_OTP_ENABLED
-        value: "true"
+        value: "false"
       - key: DEMO_OTP
         value: "482910"
       - key: DB_CLIENT
