@@ -4,11 +4,16 @@ const isWin = process.platform === "win32";
 const npmCmd = isWin ? "npm.cmd" : "npm";
 
 function startService(label, cwd, args) {
-  const child = spawn(npmCmd, args, {
-    cwd,
-    stdio: ["inherit", "pipe", "pipe"],
-    shell: isWin
-  });
+  const child = isWin
+    ? spawn(`${npmCmd} ${args.join(" ")}`, {
+        cwd,
+        stdio: ["inherit", "pipe", "pipe"],
+        shell: true
+      })
+    : spawn(npmCmd, args, {
+        cwd,
+        stdio: ["inherit", "pipe", "pipe"]
+      });
 
   const prefix = `[${label}]`;
   child.stdout.on("data", (chunk) => {
